@@ -10,19 +10,19 @@ let
     concatStringsSep
     optionals
     makeLibraryPath
-    filter
-    mapAttrs
-    attrValues
+    mapAttrsToList
+    escapeShellArg
     ;
   inherit (options.overrides) darwin linux;
   inherit (pkgs.stdenv) mkDerivation;
 
   # Rust setup
   rust = import ./rust-toolchain { inherit pkgs; } options.rust;
+  buildRust = rust.passthru.buildToolchain or rust;
 
   createRustPlatform = pkgs.makeRustPlatform {
-    cargo = rust;
-    rustc = rust;
+    cargo = buildRust;
+    rustc = buildRust;
   };
 
   # Environment and flags
@@ -44,10 +44,10 @@ let
   };
 
   env = {
-    RUSTFLAGS = concatStringsSep " " ((systemFlags.${pkgs.stdenv.hostPlatform.system}) ++ flagsFromCargoConfig);
-    LD_LIBRARY_PATH = makeLibraryPath (
-      (filter utils.containsLibraries options.dependencies) ++ [ pkgs.stdenv.cc.cc.lib ]
+    RUSTFLAGS = concatStringsSep " " (
+      (systemFlags.${pkgs.stdenv.hostPlatform.system}) ++ flagsFromCargoConfig
     );
+    LD_LIBRARY_PATH = makeLibraryPath (options.dependencies ++ [ pkgs.stdenv.cc.cc.lib ]);
   };
 
   # System-specific dependencies. Nixpkgs' Darwin stdenv carries the
@@ -61,50 +61,19 @@ let
 
   # Build functions
   buildRustPackage = import ./build-rust-package.nix {
-    inherit pkgs rust;
+    inherit pkgs;
+    rust = buildRust;
+    rustPlatform = createRustPlatform;
     defaults = {
       name = options.name;
       env = env // options.env;
       buildInputs = options.dependencies;
-      nativeBuildInputs = [ pkgs.pkg-config ] ++ systemSpecificDependencies.${pkgs.stdenv.hostPlatform.system};
+      nativeBuildInputs = [
+        pkgs.pkg-config
+      ]
+      ++ systemSpecificDependencies.${pkgs.stdenv.hostPlatform.system};
     };
   };
-
-  # Script generation
-  watch = cmd: ''
-    exec ${pkgs.cargo-watch}/bin/cargo-watch watch -s "${cmd} ''${@}"
-  '';
-
-  script =
-    name: cmd:
-    let
-      baseScript = pkgs.writeShellApplication {
-        name = "${options.name}-${name}";
-        runtimeInputs = [ rust ];
-        text = ''
-          export CARGO="${rust}/bin/cargo"
-          export RUSTC="${rust}/bin/rustc"
-          export RUSTFLAGS="${env.RUSTFLAGS}"
-          exec ${cmd} "''${@}"
-        '';
-        checkPhase = "";
-      };
-      watchScript = pkgs.writeShellApplication {
-        name = "${options.name}-watch-${name}";
-        runtimeInputs = [ pkgs.cargo-watch ];
-        text = ''
-          exec ${pkgs.cargo-watch}/bin/cargo-watch -x "${options.name}-${name} ''${*}"
-        '';
-        checkPhase = "";
-      };
-    in
-    pkgs.symlinkJoin {
-      name = "${options.name}-${name}-combined";
-      paths = [
-        baseScript
-        watchScript
-      ];
-    };
 
   # Cargo commands and extensions
   cargoCommands = {
@@ -127,21 +96,45 @@ let
     mutants = "${bin "cargo-mutants"} mutants";
   };
 
-  # Package creation
-  createPackages = mapAttrs (name: cmd: script name cmd);
+  allCommands = cargoCommands // cargoExtensions;
 
-  rustPackages = pkgs.symlinkJoin {
-    name = "${options.name}-packages";
-    paths =
-      [
-        pkgs.pkg-config
-        pkgs.cargo-watch
-        (pkgs.writeShellScriptBin "${options.name}-watch" (watch "${options.name}-check"))
-      ]
-      ++ (attrValues (createPackages cargoCommands))
-      ++ (attrValues (createPackages cargoExtensions))
-      ++ systemSpecificDependencies.${pkgs.stdenv.hostPlatform.system};
-  };
+  installCommandScripts = concatStringsSep "\n" (
+    mapAttrsToList (
+      name: cmd:
+      let
+        baseScript = ''
+          #!${pkgs.runtimeShell}
+          set -o errexit
+          set -o nounset
+          set -o pipefail
+          export PATH=${escapeShellArg "${rust}/bin"}:"$PATH"
+          export CARGO=${escapeShellArg "${rust}/bin/cargo"}
+          export RUSTC=${escapeShellArg "${rust}/bin/rustc"}
+          export RUSTFLAGS=${escapeShellArg env.RUSTFLAGS}
+          exec ${cmd} "$@"
+        '';
+        watchScript = ''
+          #!${pkgs.runtimeShell}
+          set -o errexit
+          set -o nounset
+          set -o pipefail
+          export PATH=${escapeShellArg "${pkgs.cargo-watch}/bin"}:"$PATH"
+          exec ${pkgs.cargo-watch}/bin/cargo-watch -x "${options.name}-${name} $*"
+        '';
+      in
+      ''
+        printf '%s' ${escapeShellArg baseScript} > "$out/bin/${options.name}-${name}"
+        chmod +x "$out/bin/${options.name}-${name}"
+        printf '%s' ${escapeShellArg watchScript} > "$out/bin/${options.name}-watch-${name}"
+        chmod +x "$out/bin/${options.name}-watch-${name}"
+      ''
+    ) allCommands
+  );
+
+  watchMainScript = ''
+    #!${pkgs.runtimeShell}
+    exec ${pkgs.cargo-watch}/bin/cargo-watch watch -s "${options.name}-check $@"
+  '';
 
   # Shell completion
   proxyCompletion = ''
@@ -167,25 +160,35 @@ let
         complete -F _${options.name}_complete ${options.name}
   '';
 
-  # Main script
-  mainScript = mkDerivation {
-    name = "${options.name}-1.0.0";
+  # All development command wrappers and shell completion in one derivation.
+  rdtCommands = mkDerivation {
+    name = "${options.name}-commands-1.0.0";
     version = "1.0.0";
-    src = ./scripts;
+    dontUnpack = true;
+    dontConfigure = true;
+    dontBuild = true;
     nativeBuildInputs = [ pkgs.installShellFiles ];
     installPhase = ''
-      install -D $src/proxy.sh $out/bin/${options.name}
+      mkdir -p "$out/bin"
+      install -Dm755 ${./scripts/proxy.sh} "$out/bin/${options.name}"
       installShellCompletion --name ${options.name} --bash <(echo "${proxyCompletion}")
+
+      printf '%s' ${escapeShellArg watchMainScript} > "$out/bin/${options.name}-watch"
+      chmod +x "$out/bin/${options.name}-watch"
+
+      ${installCommandScripts}
     '';
   };
 
   # Shell inputs
-  shellInputs =
-    [
-      mainScript
-      rust
-    ]
-    ++ (if rustPackages ? paths then rustPackages.paths else [ rustPackages ]) ++ options.dependencies;
+  shellInputs = [
+    rdtCommands
+    rust
+    pkgs.pkg-config
+    pkgs.cargo-watch
+  ]
+  ++ systemSpecificDependencies.${pkgs.stdenv.hostPlatform.system}
+  ++ options.dependencies;
 
 in
 {

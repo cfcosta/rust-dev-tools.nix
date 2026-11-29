@@ -13,19 +13,6 @@ let
     else
       rhs;
 
-  containsLibraries =
-    pkg:
-    let
-      checkResult = pkgs.runCommand "check-has-libs" { } ''
-        if [ -d ${pkg.out}/lib ]; then
-          echo -n "yes"
-        else
-          echo -n "no"
-        fi > $out
-      '';
-    in
-    builtins.readFile checkResult == "yes";
-
   firstNonNull =
     with pkgs.lib;
     list:
@@ -35,5 +22,5 @@ let
     if length filtered == 0 then null else head filtered;
 in
 {
-  inherit deepMerge containsLibraries firstNonNull;
+  inherit deepMerge firstNonNull;
 }
