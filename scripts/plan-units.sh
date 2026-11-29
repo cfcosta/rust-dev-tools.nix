@@ -30,7 +30,7 @@ nix eval "${nix_args[@]}" --json "$flake#packages.$system" --apply '
         let
           plan = (package.passthru or { }).unitPlan or null;
         in
-        if plan == null then null else { inherit name; } // removeAttrs plan [ "toolchain" ]
+        if plan == null then null else { inherit name; toolchainDrv = plan.toolchain.drvPath; } // removeAttrs plan [ "toolchain" ]
       ) packages
     )
   )
@@ -41,6 +41,20 @@ if [ "$count" = 0 ]; then
   echo "plan-units: no package in $flake builds with rust-dev-tools.nix" >&2
   exit 1
 fi
+
+# Build every distinct toolchain in one nix call instead of re-evaluating the
+# flake per package.
+mapfile -t tc_names < <(jq -r 'unique_by(.toolchainDrv) | .[].name' "$work/selections.json")
+mapfile -t tc_drvs < <(jq -r 'unique_by(.toolchainDrv) | .[].toolchainDrv' "$work/selections.json")
+tc_refs=()
+for tc_name in "${tc_names[@]}"; do
+  tc_refs+=("$flake#packages.$system.$tc_name.passthru.unitPlan.toolchain")
+done
+mapfile -t tc_paths < <(nix build "${nix_args[@]}" --no-link --print-out-paths "${tc_refs[@]}")
+declare -A toolchain_out
+for i in "${!tc_drvs[@]}"; do
+  toolchain_out["${tc_drvs[$i]}"]="${tc_paths[$i]}"
+done
 
 [ -f "$plan_file" ] || echo '{"version": 1, "plans": {}}' >"$plan_file"
 jq --slurpfile selections "$work/selections.json" \
@@ -53,11 +67,12 @@ for index in $(seq 0 $((count - 1))); do
   name="$(jq -r .name <<<"$selection")"
   key="$(jq -r .key <<<"$selection")"
   inputs="$(jq -r .inputs <<<"$selection")"
+  tc_drv="$(jq -r .toolchainDrv <<<"$selection")"
   # Packages such as `default` and its alias share a selection.
   [ -n "${planned[$key]:-}" ] && continue
   planned[$key]=1
 
-  cargo="$(nix build "${nix_args[@]}" --no-link --print-out-paths "$flake#packages.$system.$name.passthru.unitPlan.toolchain")/bin/cargo"
+  cargo="${toolchain_out[$tc_drv]}/bin/cargo"
   args=(--locked --target "$(jq -r .target <<<"$selection")" --profile "$(jq -r .profile <<<"$selection")")
   features="$(jq -r '.features | join(",")' <<<"$selection")"
   [ -n "$features" ] && args+=(--features "$features")

@@ -1,6 +1,10 @@
 {
   pkgs,
   rust,
+  rustPlatform ? pkgs.makeRustPlatform {
+    cargo = rust;
+    rustc = rust;
+  },
   defaults,
 }:
 {
@@ -58,10 +62,6 @@ let
       }
     else
       lockArgs cargoLock;
-  rustPlatform = pkgs.makeRustPlatform {
-    cargo = rust;
-    rustc = rust;
-  };
   vendor = rustPlatform.importCargoLock lock;
   lockFile = pkgs.writeText "Cargo.lock" lock.lockFileContents;
   plan = import ./rust-cache/source-plan.nix { inherit lib; } src;
@@ -101,6 +101,7 @@ let
     else
       throw "buildRustPackage: supply version for a virtual workspace";
   target = pkgs.stdenv.hostPlatform.rust.rustcTargetSpec;
+  profileDir = if profile == "dev" then "debug" else profile;
   featureArgs = lib.escapeShellArgs (
     lib.optional buildNoDefaultFeatures "--no-default-features"
     ++ lib.optionals (buildFeatures != [ ]) [
@@ -122,14 +123,67 @@ let
   # nextest names Cargo's profile --cargo-profile; --profile is its own.
   nextestArgs = "--locked --offline --target ${lib.escapeShellArg target} --cargo-profile ${lib.escapeShellArg profile} ${featureArgs} ${packageArgs checkPackages}";
   cargo = command: "${rust}/bin/cargo ${command}";
+  drvKey = drv: builtins.unsafeDiscardStringContext (drv.drvPath or (toString drv));
+  dedupDrvs =
+    drvs:
+    builtins.attrValues (
+      builtins.listToAttrs (
+        map (drv: {
+          name = drvKey drv;
+          value = drv;
+        }) drvs
+      )
+    );
   # Compiled dependencies from other builds, each layer's own layers first.
   # Cargo keys a unit by its inputs and not by workspace, so a unit another
   # build left behind is fresh here when this build needs the same one.
-  layers = lib.unique (
-    lib.concatMap (layer: layer.passthru.layers ++ [ layer ]) (dependencyLayers ++ plannedUnits)
+  # plannedUnits is already a closed, file-disjoint DAG; only manual
+  # dependencyLayers need transitive expansion and sequential unpacking.
+  plannedDrvSet = builtins.listToAttrs (
+    map (unit: {
+      name = drvKey unit;
+      value = true;
+    }) plannedUnits
   );
-  unpack = artifacts: ''
-    zstd -dc ${artifacts}/target.tar.zst | tar -xf - -C "$CARGO_TARGET_DIR"
+  expandedDepLayers =
+    if dependencyLayers == [ ] then
+      [ ]
+    else
+      lib.unique (
+        builtins.filter (layer: !(plannedDrvSet ? ${drvKey layer})) (
+          lib.concatMap (layer: layer.passthru.layers ++ [ layer ]) dependencyLayers
+        )
+      );
+  layers = plannedUnits ++ expandedDepLayers;
+  unpackParallel = listVar: ''
+    mkdir -p "$CARGO_TARGET_DIR" \
+      "$CARGO_TARGET_DIR"/{debug,${lib.escapeShellArg profileDir}}/{deps,build,.fingerprint} \
+      "$CARGO_TARGET_DIR"/${lib.escapeShellArg target}/{debug,${lib.escapeShellArg profileDir}}/{deps,build,.fingerprint}
+    if [ -s "${listVar}" ]; then
+      _rdt_count="$(wc -l < "${listVar}")"
+      _rdt_jobs="''${NIX_BUILD_CORES:-1}"
+      [ "$_rdt_jobs" -lt 1 ] && _rdt_jobs=1
+      if [ "$_rdt_jobs" -eq 1 ] || [ "$_rdt_count" -le 1 ]; then
+        while IFS= read -r _rdt_layer; do
+          [ -n "$_rdt_layer" ] && zstd -dc "$_rdt_layer/target.tar.zst" | tar -xf - -C "$CARGO_TARGET_DIR"
+        done < "${listVar}"
+      else
+        _rdt_batch=$(( (_rdt_count + _rdt_jobs - 1) / _rdt_jobs ))
+        xargs -P "$_rdt_jobs" -n "$_rdt_batch" bash -euo pipefail -c '
+          dest="$1"; shift
+          for layer in "$@"; do
+            zstd -dc "$layer/target.tar.zst" | tar -xf - -C "$dest"
+          done
+        ' _ "$CARGO_TARGET_DIR" < "${listVar}"
+      fi
+    fi
+  '';
+  unpackSequential = listVar: ''
+    if [ -s "${listVar}" ]; then
+      while IFS= read -r _rdt_layer; do
+        [ -n "$_rdt_layer" ] && zstd -dc "$_rdt_layer/target.tar.zst" | tar -xf - -C "$CARGO_TARGET_DIR"
+      done < "${listVar}"
+    fi
   '';
   # Cargo's environment for a build whose crates are vendored in `vendor`.
   configure = vendor: ''
@@ -201,11 +255,10 @@ let
           pkgs
           lib
           rust
-          python
           target
           profile
-          configure
           crateOverrides
+          unpackParallel
           ;
         inherit (lock) lockFileContents;
         env = generatedEnv;
@@ -254,12 +307,12 @@ let
     buildInputs =
       defaults.buildInputs
       ++ buildInputs
-      ++ lib.concatMap (unit: unit.passthru.nativeInputs.buildInputs) plannedUnits
+      ++ dedupDrvs (lib.concatMap (unit: unit.passthru.nativeInputs.buildInputs) plannedUnits)
       ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ];
     nativeBuildInputs =
       defaults.nativeBuildInputs
       ++ nativeBuildInputs
-      ++ lib.concatMap (unit: unit.passthru.nativeInputs.nativeBuildInputs) plannedUnits
+      ++ dedupDrvs (lib.concatMap (unit: unit.passthru.nativeInputs.nativeBuildInputs) plannedUnits)
       ++ [
         rust
         pkgs.python3
@@ -271,16 +324,26 @@ let
     '';
     dontFixup = true;
   };
+  unitLayersText = lib.concatMapStrings (layer: "${layer}\n") plannedUnits;
+  depSeqLayersText = lib.concatMapStrings (layer: "${layer}\n") expandedDepLayers;
+  finalSeqLayersText = lib.concatMapStrings (layer: "${layer}\n") (
+    expandedDepLayers ++ [ cargoArtifacts ]
+  );
   cargoArtifacts = pkgs.stdenv.mkDerivation (
     shared
     // {
       name = "${packageName}-dependencies-${packageVersion}";
       src = dummySource;
       preBuild = preBuildDependencies;
+      rdtUnitLayers = unitLayersText;
+      rdtSeqLayers = depSeqLayersText;
+      passAsFile = [
+        "rdtUnitLayers"
+        "rdtSeqLayers"
+      ];
       configurePhase = shared.configurePhase + ''
-        mkdir -p "$CARGO_TARGET_DIR"
-        ${lib.concatMapStrings unpack layers}
-        chmod -R u+w "$CARGO_TARGET_DIR"
+        ${unpackParallel "$rdtUnitLayersPath"}
+        ${unpackSequential "$rdtSeqLayersPath"}
         # Unpacked files carry mtime 1; whatever this build writes is newer.
         touch "$NIX_BUILD_TOP/layers-unpacked"
       '';
@@ -294,8 +357,8 @@ let
         # Only what the layers lack: the final stage unpacks them first.
         (cd "$CARGO_TARGET_DIR" && find . ! -type d -newer "$NIX_BUILD_TOP/layers-unpacked" -print0) |
           LC_ALL=C sort -z |
-          tar --mtime=@1 --owner=0 --group=0 --numeric-owner \
-            -C "$CARGO_TARGET_DIR" --null -T - -cf - | zstd -T"$NIX_BUILD_CORES" -o "$out/target.tar.zst"
+          tar --mtime=@1 --mode=u+w --owner=0 --group=0 --numeric-owner \
+            -C "$CARGO_TARGET_DIR" --null -T - -cf - | zstd -1 -T"$NIX_BUILD_CORES" -o "$out/target.tar.zst"
       '';
       passthru = { inherit layers; };
     }
@@ -341,10 +404,15 @@ pkgs.stdenv.mkDerivation (
       meta
       ;
     dontFixup = false;
+    rdtUnitLayers = unitLayersText;
+    rdtSeqLayers = finalSeqLayersText;
+    passAsFile = [
+      "rdtUnitLayers"
+      "rdtSeqLayers"
+    ];
     configurePhase = shared.configurePhase + ''
-      mkdir -p "$CARGO_TARGET_DIR"
-      ${lib.concatMapStrings unpack (layers ++ [ cargoArtifacts ])}
-      chmod -R u+w "$CARGO_TARGET_DIR"
+      ${unpackParallel "$rdtUnitLayersPath"}
+      ${unpackSequential "$rdtSeqLayersPath"}
       ${cargo "metadata"} --locked --offline --no-deps --format-version 1 ${featureArgs} > "$NIX_BUILD_TOP/workspace.json"
     '';
     buildPhase = ''

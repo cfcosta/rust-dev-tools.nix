@@ -1,6 +1,7 @@
 """Copy this workspace's installable build artifacts before tests can alter them."""
 
 import json
+import os
 import pathlib
 import shutil
 import sys
@@ -26,4 +27,7 @@ for line in open(sys.argv[2]):
             raise ValueError(f"workspace artifacts collide at {destination}: {seen[destination]} and {source}")
         seen[destination] = source
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, destination)
+        try:
+            os.link(source, destination)
+        except OSError:
+            shutil.copy2(source, destination)

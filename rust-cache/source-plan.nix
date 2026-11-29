@@ -19,6 +19,10 @@ let
         kind == "directory"
         && !(builtins.elem name [
           ".git"
+          ".jj"
+          ".direnv"
+          "node_modules"
+          "result"
           "target"
         ])
       then
