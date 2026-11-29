@@ -16,6 +16,20 @@ let
       cp "$cargoBuildLog" "$out/share/cargo-build.json"
     '';
   };
+  # Automatic IFD planning: computes the exact same unit graph offline
+  # without a checked-in rust-units.json.
+  baseAuto = rdt.buildRustPackage {
+    src = ../runtime-closure/fixture;
+    unitPlan = "auto";
+  };
+  consumerAuto = rdt.buildRustPackage {
+    src = ../dependency-layers/consumer;
+    unitPlan = "auto";
+    postInstall = ''
+      mkdir -p "$out/share"
+      cp "$cargoBuildLog" "$out/share/cargo-build.json"
+    '';
+  };
   # The consumer's plan read as the base's: made from other manifests.
   stale = rdt.buildRustPackage {
     src = ../dependency-layers/consumer;
@@ -30,6 +44,15 @@ assert lib.assertMsg (
   smallvec base == smallvec consumer && smallvec base != [ ]
 ) "both packages take smallvec from one derivation";
 assert lib.assertMsg (stale.passthru.unitPlan.units == 0) "a plan of other manifests is not used";
+assert lib.assertMsg (
+  baseAuto.passthru.unitPlan.units == 1
+) "auto unitPlan plans smallvec without a json file";
+assert lib.assertMsg (
+  consumerAuto.passthru.unitPlan.units == 2
+) "auto unitPlan plans smallvec and itoa without a json file";
+assert lib.assertMsg (
+  smallvec baseAuto == smallvec consumerAuto && smallvec baseAuto == smallvec base
+) "auto unitPlan shares the exact same smallvec derivation as a committed plan";
 {
   testUnitPlan = pkgs.runCommand "test-unit-plan" { nativeBuildInputs = [ pkgs.zstd ]; } ''
     test "$(${consumer}/bin/rdt-layer-consumer)" = 4
@@ -44,6 +67,20 @@ assert lib.assertMsg (stale.passthru.unitPlan.units == 0) "a plan of other manif
       [.[] | select(.reason == "compiler-artifact" and (.package_id | test("smallvec|itoa")))]
       | length == 2 and all(.fresh)
     ' ${consumer}/share/cargo-build.json
+    touch "$out"
+  '';
+
+  testAutoUnitPlan = pkgs.runCommand "test-auto-unit-plan" { nativeBuildInputs = [ pkgs.zstd ]; } ''
+    test "$(${consumerAuto}/bin/rdt-layer-consumer)" = 4
+    zstd -dc ${consumerAuto.cargoArtifacts}/target.tar.zst | tar -t > stored
+    if grep -E '/build/(smallvec|itoa)/' stored; then
+      echo "an auto-planned crate was compiled again" >&2
+      exit 1
+    fi
+    ${pkgs.jq}/bin/jq -e -s '
+      [.[] | select(.reason == "compiler-artifact" and (.package_id | test("smallvec|itoa")))]
+      | length == 2 and all(.fresh)
+    ' ${consumerAuto}/share/cargo-build.json
     touch "$out"
   '';
 }

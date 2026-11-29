@@ -242,14 +242,51 @@ let
       inherit (lock) lockFileContents;
     }
   );
-  plannedEntry =
-    if unitPlan != null && builtins.pathExists unitPlan then
-      (lib.importJSON unitPlan).plans.${unitKey} or null
+  autoPlanDrv =
+    pkgs.runCommand "${packageName}-unit-plan.json"
+      {
+        nativeBuildInputs = [
+          rust
+          pkgs.python3
+        ];
+        RUSTFLAGS = mergedEnv.RUSTFLAGS or "";
+      }
+      ''
+        cp -R ${dummySource} "$NIX_BUILD_TOP/src"
+        chmod -R u+w "$NIX_BUILD_TOP/src"
+        cd "$NIX_BUILD_TOP/src"
+        ${configure vendor}
+        cp ${lockFile} Cargo.lock
+        export __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS=nightly
+        ${cargo "build"} ${buildArgs} --unit-graph -Z unstable-options > "$NIX_BUILD_TOP/build.json"
+        graphs=("$NIX_BUILD_TOP/build.json")
+        ${lib.optionalString doCheck ''
+          ${cargo "test"} ${checkArgs} --no-run --unit-graph -Z unstable-options > "$NIX_BUILD_TOP/test.json"
+          graphs+=("$NIX_BUILD_TOP/test.json")
+        ''}
+        ${pkgs.python3}/bin/python ${./rust-cache/plan-units.py} "''${graphs[@]}" > "$out"
+      '';
+  plannedNodes =
+    if unitPlan == "auto" then
+      lib.importJSON autoPlanDrv
+    else if unitPlan != null && builtins.pathExists unitPlan then
+      let
+        entry = (lib.importJSON unitPlan).plans.${unitKey} or null;
+      in
+      if entry != null && entry.inputs == unitInputs then
+        entry.nodes
+      else
+        builtins.trace
+          "rdt: ${packageName} has no current unit plan, so its dependencies build in one derivation; run `nix run github:cfcosta/rust-dev-tools.nix#plan` to write one"
+          [ ]
+    else if unitPlan != null then
+      builtins.trace
+        "rdt: ${packageName} has no current unit plan, so its dependencies build in one derivation; run `nix run github:cfcosta/rust-dev-tools.nix#plan` to write one"
+        [ ]
     else
-      null;
-  planIsCurrent = plannedEntry != null && plannedEntry.inputs == unitInputs;
+      [ ];
   plannedUnits =
-    if planIsCurrent then
+    if plannedNodes != [ ] then
       import ./rust-cache/units.nix {
         inherit
           pkgs
@@ -265,11 +302,7 @@ let
         rustflags = mergedEnv.RUSTFLAGS or "";
         manifestProfile = plan.manifests."Cargo.toml".profile or null;
         config = plan.configs.".cargo/config.toml" or plan.configs.".cargo/config" or null;
-      } plannedEntry.nodes
-    else if unitPlan != null then
-      builtins.trace
-        "rdt: ${packageName} has no current unit plan, so its dependencies build in one derivation; run `nix run github:cfcosta/rust-dev-tools.nix#plan` to write one"
-        [ ]
+      } plannedNodes
     else
       [ ];
 
@@ -388,6 +421,9 @@ assert lib.assertMsg (builtins.all builtins.isString (
 )) "buildRustPackage: cargoPackages and checkPackages must be lists of Cargo package names";
 assert lib.assertMsg (builtins.isString packageName && builtins.isString packageVersion)
   "buildRustPackage: pname and version must be strings (supply overrides for inherited workspace identity)";
+assert lib.assertMsg (
+  unitPlan == null || unitPlan == "auto" || builtins.isPath unitPlan || builtins.isString unitPlan
+) "buildRustPackage: unitPlan must be null, \"auto\", or a path to a unit plan JSON file";
 pkgs.stdenv.mkDerivation (
   shared
   // {
