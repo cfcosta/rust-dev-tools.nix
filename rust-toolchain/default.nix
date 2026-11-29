@@ -232,23 +232,7 @@ let
       # With `rustfmt` taken from another toolchain, this one ships none, so
       # cargo cannot find a second cargo-fmt beside itself.
       # A formatter alone needs rustfmt and the compiler libraries it links.
-      hostComponents =
-        if options.formatterOnly or false then
-          [
-            "rustc"
-            "rustfmt"
-          ]
-        else
-          filter (c: !(options.withoutRustfmt or false) || name c != "rustfmt-preview" && c != "rustfmt")
-          (
-            required
-            ++ optionals (wanted.profile != "minimal") (filter (c: entry c host != null) development)
-            ++ wanted.components
-          );
-
-      parts =
-        map (component: need component host) (unique hostComponents)
-        ++ map (target: need "rust-std" target) (filter (t: t != host) (unique wanted.targets));
+      extraTargets = filter (t: t != host) (unique wanted.targets);
 
       tarball =
         part:
@@ -264,75 +248,158 @@ let
               sha256 = part.hash;
             }
         );
+
+      mkToolchain =
+        {
+          components,
+          targets,
+          formatterOnly ? false,
+          buildToolchain ? null,
+        }:
+        let
+          uniqueComponents = unique components;
+          parts =
+            map (component: need component host) uniqueComponents
+            ++ map (target: need "rust-std" target) targets;
+        in
+        stdenv.mkDerivation (finalAttrs: {
+          pname = if formatterOnly then "rustfmt" else "rust-toolchain";
+          version = found.label;
+
+          srcs = map tarball parts;
+          dontUnpack = true;
+          dontConfigure = true;
+          dontBuild = true;
+          # rlibs and the compiler's own libraries must keep their symbols.
+          dontStrip = true;
+
+          nativeBuildInputs = optionals stdenv.hostPlatform.isLinux [ pkgs.autoPatchelfHook ];
+          buildInputs = optionals stdenv.hostPlatform.isLinux [
+            stdenv.cc.cc.lib
+            pkgs.zlib
+          ];
+
+          # Each tarball lists its component directories in `components`; their
+          # contents merge into one sysroot. Unpack component tarballs in parallel.
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            tmpRoot="$(mktemp -d)"
+            jobs="''${NIX_BUILD_CORES:-1}"
+            [ "$jobs" -lt 1 ] && jobs=1
+            idx=0
+            pids=()
+            dirs=()
+            for src in $srcs; do
+              dir="$tmpRoot/$idx"
+              mkdir -p "$dir"
+              dirs+=("$dir")
+              tar -xf "$src" -C "$dir" --strip-components=1 &
+              pids+=($!)
+              idx=$((idx + 1))
+              if [ "''${#pids[@]}" -ge "$jobs" ]; then
+                wait "''${pids[0]}"
+                pids=("''${pids[@]:1}")
+              fi
+            done
+            for pid in "''${pids[@]}"; do
+              wait "$pid"
+            done
+            for dir in "''${dirs[@]}"; do
+              while read -r component; do
+                cp -R "$dir/$component/." "$out/"
+              done < "$dir/components"
+              rm -f "$out/manifest.in"
+            done
+            rm -rf "$tmpRoot"
+          ''
+          # rustc links through the bundled LLD by default on some Linux targets,
+          # calling gcc-ld/ld.lld past Nix's linker wrapper, so binaries lose the
+          # runpath to libraries such as libstdc++. Nixpkgs' wrapped ld.lld adds
+          # it back.
+          + lib.optionalString (stdenv.hostPlatform.isLinux && !formatterOnly) ''
+            for gccld in "$out"/lib/rustlib/*/bin/gcc-ld; do
+              if [ -e "$gccld/ld.lld" ]; then
+                ln -sf ${pkgs.llvmPackages.bintools}/bin/ld.lld "$gccld/ld.lld"
+              fi
+            done
+          ''
+          + lib.optionalString formatterOnly ''
+            find "$out/bin" -mindepth 1 ! -name rustfmt ! -name cargo-fmt -delete
+            rm -rf "$out/lib/rustlib" "$out/libexec" "$out/share"
+          ''
+          + ''
+            runHook postInstall
+          '';
+
+          # rust-src holds thousands of .rs files with no ELF binaries; keep it out
+          # of autoPatchelfHook's scan during fixupPhase.
+          preFixup = lib.optionalString (stdenv.hostPlatform.isLinux && !formatterOnly) ''
+            if [ -d "$out/lib/rustlib/src" ]; then
+              mv "$out/lib/rustlib/src" "$NIX_BUILD_TOP/rust-src"
+            fi
+          '';
+          postFixup = lib.optionalString (stdenv.hostPlatform.isLinux && !formatterOnly) ''
+            if [ -d "$NIX_BUILD_TOP/rust-src" ]; then
+              mv "$NIX_BUILD_TOP/rust-src" "$out/lib/rustlib/src"
+            fi
+          '';
+
+          passthru = {
+            # The directory rustc reports as its sysroot, also through the
+            # rustfmt join below: the path compiled binaries can name.
+            sysroot = finalAttrs.finalPackage;
+            # Minimal compiler toolchain used by package and unit builds so dev
+            # tools (rust-analyzer, clippy, rust-src, rustfmt) neither bloat
+            # build closures nor invalidate caches when changed.
+            buildToolchain = if buildToolchain != null then buildToolchain else finalAttrs.finalPackage;
+            inherit (found) label;
+            inherit (wanted) channel;
+            components = uniqueComponents;
+          };
+
+          meta = {
+            description = "Rust ${found.label} toolchain";
+          }
+          // lib.optionalAttrs formatterOnly {
+            mainProgram = "rustfmt";
+            platforms = lib.platforms.all;
+          };
+        });
+
+      # Compiler-only toolchain: required components plus any explicitly
+      # requested components/targets, without implicit development tools.
+      buildComponents = unique (required ++ wanted.components);
+      buildToolchain = mkToolchain {
+        components = buildComponents;
+        targets = extraTargets;
+      };
+
+      devComponents = unique (
+        filter (c: !(options.withoutRustfmt or false) || (name c != "rustfmt-preview" && c != "rustfmt")) (
+          required
+          ++ optionals (wanted.profile != "minimal") (filter (c: entry c host != null) development)
+          ++ wanted.components
+        )
+      );
     in
-    stdenv.mkDerivation (finalAttrs: {
-      pname = if options.formatterOnly or false then "rustfmt" else "rust-toolchain";
-      version = found.label;
-
-      srcs = map tarball parts;
-      dontUnpack = true;
-      dontConfigure = true;
-      dontBuild = true;
-      # rlibs and the compiler's own libraries must keep their symbols.
-      dontStrip = true;
-
-      nativeBuildInputs = optionals stdenv.hostPlatform.isLinux [ pkgs.autoPatchelfHook ];
-      buildInputs = optionals stdenv.hostPlatform.isLinux [
-        stdenv.cc.cc.lib
-        pkgs.zlib
-      ];
-
-      # Each tarball lists its component directories in `components`; their
-      # contents merge into one sysroot.
-      installPhase = ''
-        runHook preInstall
-        mkdir -p "$out"
-        for src in $srcs; do
-          dir="$(mktemp -d)"
-          tar -xf "$src" -C "$dir" --strip-components=1
-          while read -r component; do
-            cp -R "$dir/$component/." "$out/"
-          done < "$dir/components"
-          rm -f "$out/manifest.in"
-          rm -rf "$dir"
-        done
-      ''
-      # rustc links through the bundled LLD by default on some Linux targets,
-      # calling gcc-ld/ld.lld past Nix's linker wrapper, so binaries lose the
-      # runpath to libraries such as libstdc++. Nixpkgs' wrapped ld.lld adds
-      # it back.
-      + lib.optionalString (stdenv.hostPlatform.isLinux && !(options.formatterOnly or false)) ''
-        for gccld in "$out"/lib/rustlib/*/bin/gcc-ld; do
-          if [ -e "$gccld/ld.lld" ]; then
-            ln -sf ${pkgs.llvmPackages.bintools}/bin/ld.lld "$gccld/ld.lld"
-          fi
-        done
-      ''
-      + lib.optionalString (options.formatterOnly or false) ''
-        find "$out/bin" -mindepth 1 ! -name rustfmt ! -name cargo-fmt -delete
-        rm -rf "$out/lib/rustlib" "$out/libexec" "$out/share"
-      ''
-      + ''
-        runHook postInstall
-      '';
-
-      passthru = {
-        # The directory rustc reports as its sysroot, also through the
-        # rustfmt join below: the path compiled binaries can name.
-        sysroot = finalAttrs.finalPackage;
-        inherit (found) label;
-        inherit (wanted) channel;
-        components = unique hostComponents;
-      };
-
-      meta = {
-        description = "Rust ${found.label} toolchain";
+    if options.formatterOnly or false then
+      mkToolchain {
+        components = [
+          "rustc"
+          "rustfmt"
+        ];
+        targets = [ ];
+        formatterOnly = true;
       }
-      // lib.optionalAttrs (options.formatterOnly or false) {
-        mainProgram = "rustfmt";
-        platforms = lib.platforms.all;
+    else if devComponents == buildComponents then
+      buildToolchain
+    else
+      mkToolchain {
+        components = devComponents;
+        targets = extraTargets;
+        inherit buildToolchain;
       };
-    });
 
   # `options.rustfmt`, a second selection, supplies rustfmt and cargo-fmt:
   # a stable compiler with a nightly's formatting options. The result links
@@ -342,14 +409,7 @@ let
     options:
     let
       main = toolchain (removeAttrs options [ "rustfmt" ] // { withoutRustfmt = true; });
-      fmt = toolchain (
-        options.rustfmt
-        // {
-          profile = "minimal";
-          components = [ "rustfmt" ];
-          targets = [ ];
-        }
-      );
+      fmt = toolchain (options.rustfmt // { formatterOnly = true; });
     in
     pkgs.runCommand "rust-toolchain-${main.version}-rustfmt-${fmt.version}"
       {
