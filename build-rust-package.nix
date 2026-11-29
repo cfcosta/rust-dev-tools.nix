@@ -36,7 +36,7 @@
   installCheckPhase ? null,
   disallowedReferences ? [ ],
   dependencyLayers ? [ ],
-  unitPlan ? null,
+  unitPlan ? "auto",
   crateOverrides ? { },
   meta ? { },
   passthru ? { },

@@ -132,7 +132,7 @@ This is a supported subset of the Nixpkgs builder interface, not a drop-in repla
 | `desktopItems` | Desktop entries for `copyDesktopItems`, which must be in `nativeBuildInputs`. |
 | `doInstallCheck`, `installCheckPhase` | Checks against the installed package. |
 | `disallowedReferences` | Store paths the final package must not reference, such as the toolchain. |
-| `unitPlan` | `"auto"` to compute the unit graph automatically via IFD (cached across `.rs` edits), or a committed `rust-units.json` from `nix run github:cfcosta/rust-dev-tools.nix#plan` for pure no-IFD evaluation. Each planned registry crate builds in a derivation of its own. |
+| `unitPlan` | Defaults to `"auto"`, which computes the unit graph automatically via IFD (cached across `.rs` edits) so each registry crate builds in a derivation of its own. Pass a committed `rust-units.json` from `nix run github:cfcosta/rust-dev-tools.nix#plan` for pure no-IFD evaluation, or `null` to compile all dependencies in one derivation. |
 | `crateOverrides` | Native inputs, `env`, and `preBuild` for planned crates, by crate name, in the form of Nixpkgs' `defaultCrateOverrides`. |
 | `dependencyLayers` | Other packages' `cargoArtifacts` to start the dependency stage from. |
 | `meta`, `passthru` | Final-package metadata and caller passthru attributes. `passthru.cargoArtifacts` and `passthru.buildOnly` are reserved. |
@@ -163,9 +163,7 @@ See [the local caching decision](docs/decisions/local-cache.md) for the implemen
 
 ## Share compiled crates between builds
 
-With a unit plan, each registry crate a build compiles comes from a derivation of its own. Builds that compile a crate the same way, in one project or in several, then share that derivation, and a lockfile change rebuilds only the crates it changes.
-
-The simplest setup is `unitPlan = "auto";`, which computes Cargo's unit graph offline from the package's manifests and `Cargo.lock` during evaluation (via IFD) and caches the plan across `.rs` edits — no checked-in JSON file is needed and the plan never goes stale.
+By default (`unitPlan = "auto"`), each registry crate a build compiles comes from a derivation of its own. Builds that compile a crate the same way, in one project or in several, then share that derivation, and a lockfile change rebuilds only the crates it changes. Cargo's unit graph is computed offline from the package's manifests and `Cargo.lock` during evaluation (via IFD) and cached across `.rs` edits — no checked-in JSON file is needed and the plan never goes stale. Pass `unitPlan = null` to build all dependencies in one derivation without IFD.
 
 For strict no-IFD evaluators (such as Hydra or cross-system evaluation), write a committed `rust-units.json` from the project's directory, pass `unitPlan = ./rust-units.json;`, and re-run it after changing dependencies, features, or the Cargo profile:
 

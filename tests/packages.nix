@@ -41,6 +41,7 @@ let
   args = {
     src = source "before";
     cargoLock.lockFile = ./fixtures/cache/before/Cargo.lock;
+    unitPlan = null;
     buildInputs = [ callerTool ];
     nativeBuildInputs = [
       nativeTool

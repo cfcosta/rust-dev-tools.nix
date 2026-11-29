@@ -2,11 +2,15 @@
 let
   rdt = self.setup pkgs { name = "rdt-layers"; };
   # smallvec, compiled for another package with other vendored crates.
-  base = rdt.buildRustPackage { src = ../runtime-closure/fixture; };
+  base = rdt.buildRustPackage {
+    src = ../runtime-closure/fixture;
+    unitPlan = null;
+  };
   build =
     dependencyLayers:
     rdt.buildRustPackage {
       src = ./consumer;
+      unitPlan = null;
       inherit dependencyLayers;
       postInstall = ''
         mkdir -p "$out/share"

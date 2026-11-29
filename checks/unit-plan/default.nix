@@ -16,15 +16,13 @@ let
       cp "$cargoBuildLog" "$out/share/cargo-build.json"
     '';
   };
-  # Automatic IFD planning: computes the exact same unit graph offline
-  # without a checked-in rust-units.json.
+  # Automatic IFD planning (the default): computes the exact same unit graph
+  # offline without a checked-in rust-units.json or explicit unitPlan flag.
   baseAuto = rdt.buildRustPackage {
     src = ../runtime-closure/fixture;
-    unitPlan = "auto";
   };
   consumerAuto = rdt.buildRustPackage {
     src = ../dependency-layers/consumer;
-    unitPlan = "auto";
     postInstall = ''
       mkdir -p "$out/share"
       cp "$cargoBuildLog" "$out/share/cargo-build.json"
