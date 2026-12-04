@@ -60,19 +60,6 @@ let
       sha256 = pkg.checksum;
     };
 
-  # Registry crates that run at build time — any `host` crate (build-deps like
-  # `luau0-src` / `openssl-src` or proc-macros that bake
-  # `env!("CARGO_MANIFEST_DIR")` and read files from it during downstream
-  # `build.rs` execution) as well as crates with their own `build.rs` — need a
-  # persistent unpacked `/nix/store` path. Pure target crates never run at build
-  # time and unpack their tarball inline inside `mkCompile`.
-  needsPersistentSrcByKey = builtins.listToAttrs (
-    map (u: {
-      name = "${u.pkg_name} ${u.pkg_version}";
-      value = true;
-    }) (builtins.filter (u: u.is_run_custom_build || u.host) units)
-  );
-
   unpackedRegistryCrate =
     pkg:
     let
@@ -153,26 +140,24 @@ let
       fi
     '';
 
-  externalSrcByKey = builtins.mapAttrs (
-    key: pkg:
+  unpackedRegistryByKey = builtins.mapAttrs (
+    _: pkg:
     if pkg ? source && (lib.hasPrefix "registry+" pkg.source || lib.hasPrefix "sparse+" pkg.source) then
-      if needsPersistentSrcByKey ? ${key} then
-        {
-          isTarball = false;
-          path = unpackedRegistryCrate pkg;
-        }
-      else
-        {
-          isTarball = true;
-          path = registryCrateTarball pkg;
-        }
-    else if pkg ? source && lib.hasPrefix "git+" pkg.source then
-      {
-        isTarball = false;
-        path = unpackedGitCrate pkg;
-      }
+      unpackedRegistryCrate pkg
     else
       null
+  ) byKey;
+
+  tarballRegistryByKey = builtins.mapAttrs (
+    _: pkg:
+    if pkg ? source && (lib.hasPrefix "registry+" pkg.source || lib.hasPrefix "sparse+" pkg.source) then
+      registryCrateTarball pkg
+    else
+      null
+  ) byKey;
+
+  unpackedGitByKey = builtins.mapAttrs (
+    _: pkg: if pkg ? source && lib.hasPrefix "git+" pkg.source then unpackedGitCrate pkg else null
   ) byKey;
 
   # Per-workspace-member filtered source: includes all non-.rs workspace assets
@@ -262,7 +247,13 @@ let
   drvKey = drv: builtins.unsafeDiscardStringContext (drv.drvPath or (toString drv));
 
   python = pkgs.python3;
-  driver = ./rustc-driver.py;
+  # Content-address the driver script so unrelated commits in rust-dev-tools.nix
+  # (e.g. daily rust-toolchain/manifests.json updates) never invalidate crate
+  # derivations even on Nix versions without lazy trees.
+  driver = builtins.path {
+    path = ./rustc-driver.py;
+    name = "rustc-driver.py";
+  };
   linkerFor =
     isHost:
     if isHost then
@@ -338,12 +329,35 @@ let
     }) units
   );
 
+  # Purely per-unit source selection so whether a target crate unpacks inline
+  # never depends on whether another unit in the same workspace uses it on host.
+  # Build-time units (`host`, `build.rs` runs, or crates with their own
+  # `build.rs`) get a persistent unpacked `/nix/store` directory so
+  # `env!("CARGO_MANIFEST_DIR")` / `DEP_*_INCLUDE` paths remain valid across
+  # sandboxes; pure target registry crates unpack their tarball inline.
   srcForUnit =
     u:
+    let
+      k = "${u.pkg_name} ${u.pkg_version}";
+      hasOwnBuildRun = builtins.any (d: d.is_build_script_run) u.deps;
+    in
     if u.kind == "path" then
       workspaceSrcByRelDir.${u.rel_dir} or src
+    else if u.kind == "git" then
+      {
+        isTarball = false;
+        path = unpackedGitByKey.${k};
+      }
+    else if u.host || u.is_run_custom_build || hasOwnBuildRun then
+      {
+        isTarball = false;
+        path = unpackedRegistryByKey.${k};
+      }
     else
-      externalSrcByKey."${u.pkg_name} ${u.pkg_version}";
+      {
+        isTarball = true;
+        path = tarballRegistryByKey.${k};
+      };
 
   # Strip fields that shouldn't invalidate external crates across projects
   # (like local unit `id` and workspace `pkg_id`).

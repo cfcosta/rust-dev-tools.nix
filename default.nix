@@ -156,6 +156,11 @@ let
         complete -F _${options.name}_complete ${options.name}
   '';
 
+  proxySh = builtins.path {
+    path = ./scripts/proxy.sh;
+    name = "rdt-proxy.sh";
+  };
+
   # All development command wrappers and shell completion in one derivation.
   rdtCommands = mkDerivation {
     name = "${options.name}-commands-1.0.0";
@@ -166,7 +171,7 @@ let
     nativeBuildInputs = [ pkgs.installShellFiles ];
     installPhase = ''
       mkdir -p "$out/bin"
-      install -Dm755 ${./scripts/proxy.sh} "$out/bin/${options.name}"
+      install -Dm755 ${proxySh} "$out/bin/${options.name}"
       installShellCompletion --name ${options.name} --bash <(echo "${proxyCompletion}")
 
       printf '%s' ${escapeShellArg watchMainScript} > "$out/bin/${options.name}-watch"

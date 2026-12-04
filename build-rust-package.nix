@@ -67,6 +67,14 @@ let
     if match == null then base else builtins.head match
   );
   python = pkgs.python3.withPackages (ps: [ ps.toml ]);
+  makeSourcePy = builtins.path {
+    path = ./rust-cache/make-source.py;
+    name = "make-source.py";
+  };
+  planGraphPy = builtins.path {
+    path = ./rust-cache/plan-graph.py;
+    name = "plan-graph.py";
+  };
   graphStubSource =
     pkgs.runCommand "${sourceName}-graph-stub"
       {
@@ -74,7 +82,7 @@ let
         passAsFile = [ "planJSON" ];
       }
       ''
-        ${python}/bin/python ${./rust-cache/make-source.py} "$planJSONPath" "$out"
+        ${python}/bin/python ${makeSourcePy} "$planJSONPath" "$out"
         cp ${lockFile} "$out/Cargo.lock"
       '';
   rootPackage = plan.manifests."Cargo.toml".package or { };
@@ -161,7 +169,7 @@ let
           ${cargo "test"} ${checkArgs} --no-run --unit-graph -Z unstable-options > "$NIX_BUILD_TOP/test.json"
           testArgs=(--test-graph "$NIX_BUILD_TOP/test.json")
         ''}
-        ${pkgs.python3}/bin/python ${./rust-cache/plan-graph.py} \
+        ${pkgs.python3}/bin/python ${planGraphPy} \
           --metadata "$NIX_BUILD_TOP/metadata.json" \
           --workspace-root "$NIX_BUILD_TOP/src" \
           --build-graph "$NIX_BUILD_TOP/build.json" \
