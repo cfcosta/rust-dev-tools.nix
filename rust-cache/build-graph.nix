@@ -60,15 +60,17 @@ let
       sha256 = pkg.checksum;
     };
 
-  # Only registry crates with a `build.rs` need a persistent unpacked store
-  # path (so `DEP_*_INCLUDE` / `rustc-link-search` referencing
-  # `CARGO_MANIFEST_DIR` remain valid in downstream derivations). All other
-  # registry crates (~88%) unpack their tarball inline inside `mkCompile`.
-  hasBuildScriptByKey = builtins.listToAttrs (
+  # Registry crates that run at build time — any `host` crate (build-deps like
+  # `luau0-src` / `openssl-src` or proc-macros that bake
+  # `env!("CARGO_MANIFEST_DIR")` and read files from it during downstream
+  # `build.rs` execution) as well as crates with their own `build.rs` — need a
+  # persistent unpacked `/nix/store` path. Pure target crates never run at build
+  # time and unpack their tarball inline inside `mkCompile`.
+  needsPersistentSrcByKey = builtins.listToAttrs (
     map (u: {
       name = "${u.pkg_name} ${u.pkg_version}";
       value = true;
-    }) (builtins.filter (u: u.is_run_custom_build) units)
+    }) (builtins.filter (u: u.is_run_custom_build || u.host) units)
   );
 
   unpackedRegistryCrate =
@@ -154,7 +156,7 @@ let
   externalSrcByKey = builtins.mapAttrs (
     key: pkg:
     if pkg ? source && (lib.hasPrefix "registry+" pkg.source || lib.hasPrefix "sparse+" pkg.source) then
-      if hasBuildScriptByKey ? ${key} then
+      if needsPersistentSrcByKey ? ${key} then
         {
           isTarball = false;
           path = unpackedRegistryCrate pkg;
