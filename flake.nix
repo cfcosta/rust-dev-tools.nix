@@ -37,14 +37,12 @@
 
       defaultOptions = {
         name = "dev";
-        cargoConfig = null;
         dependencies = [ ];
         env = { };
         rust = version.fromToolchain "stable" "latest";
         overrides = {
-          linux.useMold = true;
-          darwin.useLLD = true;
-          useSccache = true;
+          linux.useMold = false;
+          darwin.useLLD = false;
         };
       };
 
@@ -87,24 +85,6 @@
         in
         {
           devShells.default = pkgs.mkShell { packages = with pkgs; [ nixfmt-rfc-style ]; };
-
-          # Writes the unit plan of the flake in the current directory.
-          apps.plan = {
-            type = "app";
-            program = "${
-              pkgs.writeShellApplication {
-                name = "rdt-plan";
-                runtimeInputs = with pkgs; [
-                  jq
-                  python3
-                ];
-                text = ''
-                  export RDT_PLANNER=${./rust-cache/plan-units.py}
-                  exec bash ${./scripts/plan-units.sh} "$@"
-                '';
-              }
-            }/bin/rdt-plan";
-          };
 
           checks =
             let
@@ -191,7 +171,6 @@
             // import ./checks/build-shapes { inherit pkgs self; }
             // import ./checks/toolchains { inherit pkgs self; }
             // import ./checks/runtime-closure { inherit pkgs self; }
-            // import ./checks/dependency-layers { inherit pkgs self; }
             // import ./checks/unit-plan { inherit pkgs self; };
         };
 
@@ -205,7 +184,6 @@
       inherit (lib) version setup rustfmt;
 
       checks = builtins.mapAttrs (_: env: env.checks) perSystem;
-      apps = builtins.mapAttrs (_: env: env.apps) perSystem;
       devShells = builtins.mapAttrs (_: env: env.devShells) perSystem;
     };
 }

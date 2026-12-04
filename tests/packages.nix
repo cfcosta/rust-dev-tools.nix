@@ -41,7 +41,6 @@ let
   args = {
     src = source "before";
     cargoLock.lockFile = ./fixtures/cache/before/Cargo.lock;
-    unitPlan = null;
     buildInputs = [ callerTool ];
     nativeBuildInputs = [
       nativeTool
@@ -95,9 +94,6 @@ in
   };
   invalid = {
     unknownOption = build { cargoHash = lib.fakeHash; };
-    differentCheckType = build { checkType = "debug"; };
-    differentCheckFeatures = build { checkFeatures = [ "extra" ]; };
-    differentCheckDefaultFeatures = build { checkNoDefaultFeatures = true; };
     missingLockFile = build { cargoLock.outputHashes = { }; };
     unknownLockField = build {
       cargoLock = {

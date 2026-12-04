@@ -5,7 +5,6 @@
 }:
 
 let
-  inherit (builtins) readFile hasAttr fromTOML;
   inherit (pkgs.lib)
     concatStringsSep
     optionals
@@ -26,15 +25,6 @@ let
   };
 
   # Environment and flags
-  flagsFromCargoConfig =
-    if options.cargoConfig == null then
-      [ ]
-    else
-      let
-        toml = fromTOML (readFile options.cargoConfig);
-      in
-      if hasAttr "build" toml && hasAttr "rustflags" toml.build then toml.build.rustflags else [ ];
-
   systemFlags = {
     inherit (options.overrides) darwin linux;
     "x86_64-darwin" = optionals darwin.useLLD [ "-C link-arg=-fuse-ld=lld" ];
@@ -43,22 +33,16 @@ let
     "aarch64-linux" = systemFlags."x86_64-linux";
   };
 
-  useSccache = options.overrides.useSccache or true;
   linkFlags = concatStringsSep " " systemFlags.${pkgs.stdenv.hostPlatform.system};
-  compileFlags = concatStringsSep " " flagsFromCargoConfig;
 
   env = {
-    RUSTFLAGS = concatStringsSep " " (
-      (systemFlags.${pkgs.stdenv.hostPlatform.system}) ++ flagsFromCargoConfig
-    );
+    RUSTFLAGS = linkFlags;
     LD_LIBRARY_PATH = makeLibraryPath (options.dependencies ++ [ pkgs.stdenv.cc.cc.lib ]);
   };
 
-  devEnv =
-    env
-    // pkgs.lib.optionalAttrs useSccache {
-      RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
-    };
+  devEnv = env // {
+    RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
+  };
 
   # System-specific dependencies. Nixpkgs' Darwin stdenv carries the
   # Apple SDK and its frameworks.
@@ -77,7 +61,7 @@ let
     defaults = {
       name = options.name;
       env = env // options.env;
-      inherit compileFlags linkFlags;
+      inherit linkFlags;
       buildInputs = options.dependencies;
       nativeBuildInputs = [
         pkgs.pkg-config
@@ -122,7 +106,7 @@ let
           export CARGO=${escapeShellArg "${rust}/bin/cargo"}
           export RUSTC=${escapeShellArg "${rust}/bin/rustc"}
           export RUSTFLAGS=${escapeShellArg env.RUSTFLAGS}
-          ${pkgs.lib.optionalString useSccache ''export RUSTC_WRAPPER="''${RUSTC_WRAPPER:-${pkgs.sccache}/bin/sccache}"''}
+          export RUSTC_WRAPPER="''${RUSTC_WRAPPER:-${pkgs.sccache}/bin/sccache}"
           exec ${cmd} "$@"
         '';
         watchScript = ''
@@ -198,8 +182,8 @@ let
     rust
     pkgs.pkg-config
     pkgs.cargo-watch
+    pkgs.sccache
   ]
-  ++ optionals useSccache [ pkgs.sccache ]
   ++ systemSpecificDependencies.${pkgs.stdenv.hostPlatform.system}
   ++ options.dependencies;
 

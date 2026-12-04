@@ -142,7 +142,11 @@ def relpath_posix(target_path, base_dir):
 def build_plan(metadata, workspace_root, build_graph, test_graph):
     workspace_root = os.path.realpath(workspace_root)
     pkg_by_id = {pkg["id"]: pkg for pkg in metadata["packages"]}
+    # Rust 1.80's `cargo --unit-graph` emits legacy `name ver (source)` pkg_ids
+    # while `cargo metadata` emits `source#name@ver`; index by parsed triple too.
+    pkg_by_parsed = {parse_package(pkg["id"]): pkg for pkg in metadata["packages"]}
     workspace_member_ids = set(metadata.get("workspace_members", []))
+    workspace_member_parsed = {parse_package(pid) for pid in workspace_member_ids}
 
     workspace_members = {}
     for pkg_id in workspace_member_ids:
@@ -167,8 +171,9 @@ def build_plan(metadata, workspace_root, build_graph, test_graph):
 
             u = raw_units[idx]
             pkg_id = u["pkg_id"]
-            pkg = pkg_by_id[pkg_id]
-            name, version, source = parse_package(pkg_id)
+            parsed_pkg = parse_package(pkg_id)
+            name, version, source = parsed_pkg
+            pkg = pkg_by_id.get(pkg_id) or pkg_by_parsed[parsed_pkg]
 
             if source.startswith(REGISTRY_PREFIXES):
                 kind = "registry"
@@ -310,7 +315,7 @@ def build_plan(metadata, workspace_root, build_graph, test_graph):
                     "pkg_version": version,
                     "source": source,
                     "rel_dir": rel_dir,
-                    "is_workspace_member": pkg_id in workspace_member_ids,
+                    "is_workspace_member": parsed_pkg in workspace_member_parsed,
                     "target_name": target_name,
                     "crate_name": crate_name,
                     "target_kind": target_kind,

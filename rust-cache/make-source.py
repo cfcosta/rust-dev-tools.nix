@@ -1,4 +1,4 @@
-"""Construct compilable local stubs from a content-only Cargo source plan."""
+"""Construct a target-root-only stub workspace for offline Cargo graph planning."""
 
 import json
 import pathlib
@@ -6,14 +6,8 @@ import sys
 
 import toml
 
-args = sys.argv[1:]
-preserve_build_scripts = False
-if "--preserve-build-scripts" in args:
-    preserve_build_scripts = True
-    args.remove("--preserve-build-scripts")
-
-plan = json.load(open(args[0]))
-root = pathlib.Path(args[1])
+plan = json.load(open(sys.argv[1]))
+root = pathlib.Path(sys.argv[2])
 root.mkdir(parents=True, exist_ok=True)
 
 
@@ -46,8 +40,7 @@ def check_dependencies(base, dependencies):
                 raise ValueError(f"local dependency manifest is outside supplied src: {manifest}")
 
 
-# Keep the source layout so Cargo performs its own automatic target discovery.
-# Library and proc-macro crates may contain a private unused main function.
+# Keep auto-discovered target roots so Cargo performs exact target discovery.
 for path in plan["rustFiles"]:
     write(path, "fn main() {}\n")
 for path, contents in plan["configs"].items():
@@ -65,20 +58,9 @@ for path, manifest in plan["manifests"].items():
 
     if "package" in manifest:
         package = manifest["package"]
-        if "links" in package and not preserve_build_scripts:
-            raise ValueError(f"local links packages need real build-script metadata and are unsupported: {path}")
-        if preserve_build_scripts:
-            build_field = package.get("build")
-            if isinstance(build_field, str):
-                write(inside(base, build_field), "fn main() {}\n")
-        else:
-            # The changed manifest build-script path forces Cargo to invalidate all
-            # local stub units when real sources replace them, even at epoch mtimes.
-            package["build"] = ".rdt-cache-dependency/build.rs"
-            marker = str(base / package["build"])
-            if marker in plan["rustFiles"]:
-                raise ValueError(f"source uses reserved dependency marker: {marker}")
-            write(base / package["build"], "fn main() {}\n")
+        build_field = package.get("build")
+        if isinstance(build_field, str):
+            write(inside(base, build_field), "fn main() {}\n")
         for kind in ("bin", "example", "test", "bench"):
             for target in manifest.get(kind, []):
                 if "path" in target:

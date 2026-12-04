@@ -119,22 +119,18 @@ This is a supported subset of the Nixpkgs builder interface, not a drop-in repla
 | `env` | Package environment overrides for both stages. |
 | `buildType` | Cargo profile, default `"release"`. `"debug"` maps to Cargo's `"dev"` profile. |
 | `buildFeatures`, `buildNoDefaultFeatures` | Feature list and default-feature toggle; defaults are `[ ]` and `false`. |
-| `checkType`, `checkFeatures`, `checkNoDefaultFeatures` | Optional check settings. Each must equal its corresponding build setting. |
-| `cargoPackages` | Workspace packages to build and install, as `--package` arguments to both stages; defaults to `[ ]`, Cargo's default selection. |
+| `cargoPackages` | Workspace packages to build and install, as `--package` arguments; defaults to `[ ]`, Cargo's default selection. |
 | `checkPackages` | Packages whose tests run; defaults to `cargoPackages`. |
-| `doCheck` | Run package tests and prepare dev-dependencies; defaults to `true`. |
-| `useNextest` | Run the tests with cargo-nextest instead of `cargo test`; defaults to `false`. |
-| `nativeCheckInputs` | Tools the tests need, in the final stage only. |
-| `preBuildDependencies` | Commands before Cargo in the dependency stage, such as staging a cache a dependency's build script reads. |
-| `preBuild` | Commands before Cargo in the final stage, such as copying generated assets into the source. Commands both stages need go in both. |
+| `doCheck` | Compile and run package tests and doctests as per-crate cached derivations; defaults to `true`. |
+| `useNextest` | Run the compiled test binaries with `cargo-nextest` instead of direct execution; defaults to `false`. |
+| `nativeCheckInputs` | Tools the tests need, in test derivations only. |
+| `preBuild` | Commands before `rustc` in workspace crate derivations (such as copying generated assets into the source). |
 | `postInstall` | Additional final-package installation commands. |
 | `postFixup` | Final-package commands after fixup, such as `wrapProgram`. |
 | `desktopItems` | Desktop entries for `copyDesktopItems`, which must be in `nativeBuildInputs`. |
 | `doInstallCheck`, `installCheckPhase` | Checks against the installed package. |
 | `disallowedReferences` | Store paths the final package must not reference, such as the toolchain. |
-| `unitPlan` | Defaults to `"auto"`, which computes the unit graph automatically via IFD (cached across `.rs` edits) so each registry crate builds in a derivation of its own. Pass a committed `rust-units.json` from `nix run github:cfcosta/rust-dev-tools.nix#plan` for pure no-IFD evaluation, or `null` to compile all dependencies in one derivation. |
-| `crateOverrides` | Native inputs, `env`, and `preBuild` for planned crates, by crate name, in the form of Nixpkgs' `defaultCrateOverrides`. |
-| `dependencyLayers` | Other packages' `cargoArtifacts` to start the dependency stage from. |
+| `crateOverrides` | Native inputs, `env`, and `preBuild` by crate name, in the form of Nixpkgs' `defaultCrateOverrides`. |
 | `meta`, `passthru` | Final-package metadata and caller passthru attributes. `passthru.cargoArtifacts` and `passthru.buildOnly` are reserved. |
 
 For Git dependencies, place source hashes in `cargoLock.outputHashes`, keyed by `"crate-name-version"`. A supplied lockfile replaces `src/Cargo.lock` in both compilation stages. The builder reads its contents before removing source-path context, so `cargoLock.lockFile = "${src}/Cargo.lock"` does not make unrelated source edits invalidate dependencies. Changed lockfile contents still invalidate the dependency artifacts.
@@ -163,24 +159,14 @@ See [the local caching decision](docs/decisions/local-cache.md) for the implemen
 
 ## Share compiled crates between builds
 
-By default (`unitPlan = "auto"`), `rdt.buildRustPackage` resolves Cargo's exact dependency graph offline (`cargo metadata` + `cargo --unit-graph`) and compiles **every crate directly with `rustc`** in its own Nix derivation — covering registry crates, git dependencies, build scripts, proc-macros, and individual workspace member crates, with zero `.tar.zst` archive packing/unpacking and zero Cargo fingerprint mismatches.
+`rdt.buildRustPackage` resolves Cargo's exact dependency graph offline (`cargo metadata` + `cargo --unit-graph`) and compiles **every crate directly with `rustc`** in its own Nix derivation — covering registry crates, git dependencies, build scripts, proc-macros, individual workspace member crates, tests, and doctests, with zero `.tar.zst` archive packing/unpacking and zero Cargo fingerprint mismatches.
 
 Each crate derivation's hash depends strictly on its own source, its direct `--extern` inputs, and Cargo's resolved per-unit profile and features:
 - **Cross-project sharing**: Host proc-macros and build-script dependencies share across projects even when workspace `[profile.release]` differs; target crates share whenever version, resolved features, and per-unit profile match. Linker flags (`mold`/`lld`) apply only to final link steps so linker choices never invalidate `.rlib` caches, and `buildToolchain` strips IDE-only components (`clippy`, `rust-analyzer`, `rust-src`, `rustfmt`, `llvm-tools`).
-- **Per-workspace-crate caching**: Each workspace member compiles in its own derivation scoped to its own `.rs` files (plus shared workspace assets and sibling target stubs for workspace-aware proc-macros like `sqlx::query!`), so editing one crate or adding submodule `.rs` files never rebuilds sibling workspace crates or external dependencies.
-- **Dev-shell caching**: `devShell` and generated commands enable `sccache` (`RUSTC_WRAPPER`) by default (`overrides.useSccache = true`) to share interactive `cargo` compilations across local workspaces and repositories.
+- **Per-workspace-crate caching**: Each workspace member compiles and runs its tests in its own derivation scoped to its own `.rs` files (plus shared workspace assets and sibling target stubs for workspace-aware proc-macros like `sqlx::query!`), so editing one crate or adding submodule `.rs` files never rebuilds sibling workspace crates or external dependencies.
+- **Dev-shell caching**: `devShell` and generated commands enable `sccache` (`RUSTC_WRAPPER`) to share interactive `cargo` compilations across local workspaces and repositories.
 
-Pass `unitPlan = null` to fall back to the legacy two-stage Cargo builder without IFD, or pass a committed `rust-units.json` from `nix run github:cfcosta/rust-dev-tools.nix#plan`.
-
-For strict no-IFD evaluators (such as Hydra or cross-system evaluation), write a committed `rust-units.json` from the project's directory, pass `unitPlan = ./rust-units.json;`, and re-run it after changing dependencies, features, or the Cargo profile:
-
-```bash
-nix run github:cfcosta/rust-dev-tools.nix#plan
-```
-
-It writes `rust-units.json` for every package the flake builds with `buildRustPackage`, on the current system. Give it to the package with `unitPlan = ./rust-units.json;` and commit it. A missing or out-of-date plan only means the dependencies build in one derivation, as without a plan, and evaluation says so.
-
-A crate's derivation has the inputs that decide what Cargo compiles: the crate and the crates it needs, at their locked versions and resolved features, the toolchain, RUSTFLAGS, the Cargo profile and configuration, and the native inputs it declares. It does not have the package's own `buildInputs` or `env`. Nixpkgs' `defaultCrateOverrides` supply what common `-sys` crates need; give others theirs with `crateOverrides`, which takes the same form:
+Nixpkgs' `defaultCrateOverrides` supply native inputs for common `-sys` crates; give others theirs with `crateOverrides`:
 
 ```nix
 crateOverrides.candle-kernels = _: {
@@ -188,10 +174,6 @@ crateOverrides.candle-kernels = _: {
   env.CUDA_PATH = "${pkgs.cudaPackages.cudatoolkit}";
 };
 ```
-
-A crate that needs a native input it was not given fails its own build. Cargo still checks every ready-made crate in the package's own build, so a crate that does not match compiles there again rather than being used. Crates from git or local paths, and crates that need one, always build in the package's own dependency stage. Sharing works in the Linux sandbox, where every build sees the vendored crates at the same path; elsewhere a plan still splits the build but shares less.
-
-`dependencyLayers` takes other packages' `cargoArtifacts` directly: the dependency stage starts from their compiled crates and stores only what it adds.
 
 See [the unit derivations decision](docs/decisions/unit-derivations.md) for how the plan is made and checked.
 

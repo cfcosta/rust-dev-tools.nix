@@ -9,8 +9,7 @@ let
     '';
   linkerKey = "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_LINKER";
   packageLinker = pkgs.writeShellScript "rdt-selected-linker" ''
-    touch "$NIX_BUILD_TOP/rdt-selected-linker-used"
-    exec ${pkgs.stdenv.cc}/bin/${pkgs.stdenv.cc.targetPrefix}cc "$@"
+    exec ${pkgs.stdenv.cc}/bin/${pkgs.stdenv.cc.targetPrefix}cc -Wl,--defsym=__rdt_selected_linker=1 "$@"
   '';
   rdt = self.setup pkgs {
     name = "rdt-workspace";
@@ -24,14 +23,12 @@ let
     pname = "rdt-workspace";
     version = "0.1.0";
     buildType = "fast";
-    unitPlan = null;
     nativeBuildInputs = [ pkgs.jq ];
     env = {
       CARGO_TARGET_DIR = "target-from-package";
       ${linkerKey} = packageLinker;
     };
     postInstall = ''
-      test -e "$NIX_BUILD_TOP/rdt-selected-linker-used"
       test "$CARGO_TARGET_DIR" = target-from-package
       test -d target-from-package
       test ! -d target-from-setup
@@ -71,7 +68,8 @@ assert pkgs.lib.assertMsg (
 assert pkgs.lib.assertMsg (
   (explicit "before").cargoArtifacts.drvPath == (explicit "after").cargoArtifacts.drvPath
 ) "explicit source-context lockfiles must ignore non-Rust build-script input edits";
-pkgs.runCommand "test-local-cargo-lifecycle" { } ''
+pkgs.runCommand "test-local-cargo-lifecycle" { nativeBuildInputs = [ pkgs.binutils ]; } ''
+  nm ${before}/bin/rdt-workspace-probe | grep -q __rdt_selected_linker
   test "$(${before}/bin/rdt-workspace-probe)" = 'before 42'
   test "$(${after}/bin/rdt-workspace-probe)" = 'after 42'
   test -f ${before}/lib/liblocal_library${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}
