@@ -56,7 +56,15 @@ let
       }
     else
       lockArgs cargoLock;
-  vendor = rustPlatform.importCargoLock lock;
+  crates = import ./rust-cache/fetch-crates.nix {
+    inherit
+      pkgs
+      lib
+      rustPlatform
+      ;
+    inherit (lock) lockFileContents;
+    outputHashes = lock.outputHashes or { };
+  };
   lockFile = pkgs.writeText "Cargo.lock" lock.lockFileContents;
   plan = import ./rust-cache/source-plan.nix { inherit lib; } src;
   sourceName = builtins.unsafeDiscardStringContext (
@@ -70,6 +78,10 @@ let
   makeSourcePy = builtins.path {
     path = ./rust-cache/make-source.py;
     name = "make-source.py";
+  };
+  makeVendorPy = builtins.path {
+    path = ./rust-cache/make-vendor.py;
+    name = "make-vendor.py";
   };
   planGraphPy = builtins.path {
     path = ./rust-cache/plan-graph.py;
@@ -151,6 +163,8 @@ let
           pkgs.python3
         ];
         RUSTFLAGS = compileRustflags;
+        vendorPlanJSON = builtins.toJSON crates.vendorPlan;
+        passAsFile = [ "vendorPlanJSON" ];
       }
       ''
         cp -R ${graphStubSource} "$NIX_BUILD_TOP/src"
@@ -158,8 +172,10 @@ let
         cd "$NIX_BUILD_TOP/src"
         export CARGO_HOME="$NIX_BUILD_TOP/cargo-home"
         mkdir -p "$CARGO_HOME"
-        sed "s#directory = \"cargo-vendor-dir\"#directory = \"${vendor}\"#" \
-          ${vendor}/.cargo/config.toml > "$CARGO_HOME/config.toml"
+        ${pkgs.python3}/bin/python ${makeVendorPy} \
+          "$vendorPlanJSONPath" \
+          "$NIX_BUILD_TOP/vendor" \
+          "$CARGO_HOME/config.toml"
         cp ${lockFile} Cargo.lock
         export __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS=nightly
         ${cargo "metadata"} --locked --offline --format-version 1 ${featureArgs} > "$NIX_BUILD_TOP/metadata.json"
@@ -182,18 +198,16 @@ let
       pkgs
       lib
       rust
-      rustPlatform
       target
       src
       graphStubSource
+      crates
       crateOverrides
       nativeCheckInputs
       preBuild
       doCheck
       useNextest
       ;
-    inherit (lock) lockFileContents;
-    outputHashes = lock.outputHashes or { };
     env = generatedEnv;
     packageEnv = mergedEnv;
     rustflags = compileRustflags;
@@ -405,7 +419,7 @@ pkgs.stdenv.mkDerivation (
       crates = directBuilt.crateDrvs;
       checks = checkResultPaths;
       buildOnly = [
-        vendor
+        graphStubSource
         (rust.sysroot or rust)
       ];
     };

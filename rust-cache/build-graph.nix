@@ -11,12 +11,10 @@
   pkgs,
   lib,
   rust,
-  rustPlatform,
   target,
   src,
   graphStubSource,
-  lockFileContents,
-  outputHashes ? { },
+  crates,
   crateOverrides,
   env,
   packageEnv,
@@ -32,134 +30,90 @@
 graph:
 let
   units = graph.units;
-  lock = builtins.fromTOML lockFileContents;
-  packages = lock.package or [ ];
-  key = package: "${package.name} ${package.version}";
-  byKey = builtins.listToAttrs (
-    map (package: {
-      name = key package;
-      value = package;
-    }) packages
-  );
+  inherit (crates)
+    unpackedRegistryByKey
+    tarballRegistryByKey
+    unpackedGitByKey
+    ;
 
-  registries = {
-    "https://github.com/rust-lang/crates.io-index" = "https://static.crates.io/crates";
-    "sparse+https://index.crates.io/" = "https://static.crates.io/crates";
-  };
-
-  registryCrateTarball =
-    pkg:
+  # Quote-aware, injection-safe shell word splitter in Nix (no runtime `eval`).
+  splitShellWords =
+    s:
     let
-      registryIndexUrl = lib.removePrefix "registry+" pkg.source;
-      downloadUrl =
-        registries.${registryIndexUrl}
-          or (throw "build-graph.nix: unsupported registry source: ${pkg.source}");
+      len = builtins.stringLength s;
+      step =
+        acc: idx:
+        if idx >= len then
+          if acc.inWord then acc.words ++ [ acc.cur ] else acc.words
+        else
+          let
+            ch = builtins.substring idx 1 s;
+            nextIdx = idx + 1;
+          in
+          if acc.quote != "" then
+            if acc.quote == "'" then
+              if ch == "'" then
+                step (acc // { quote = ""; }) nextIdx
+              else
+                step (acc // { cur = acc.cur + ch; }) nextIdx
+            else if ch == "\"" then
+              step (acc // { quote = ""; }) nextIdx
+            else if ch == "\\" && nextIdx < len then
+              let
+                nx = builtins.substring nextIdx 1 s;
+              in
+              if nx == "\"" || nx == "\\" then
+                step (acc // { cur = acc.cur + nx; }) (idx + 2)
+              else
+                step (acc // { cur = acc.cur + ch; }) nextIdx
+            else
+              step (acc // { cur = acc.cur + ch; }) nextIdx
+          else if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" then
+            step (
+              if acc.inWord then
+                {
+                  words = acc.words ++ [ acc.cur ];
+                  cur = "";
+                  inWord = false;
+                  quote = "";
+                }
+              else
+                acc
+            ) nextIdx
+          else if ch == "'" || ch == "\"" then
+            step (
+              acc
+              // {
+                quote = ch;
+                inWord = true;
+              }
+            ) nextIdx
+          else if ch == "\\" && nextIdx < len then
+            step (
+              acc
+              // {
+                cur = acc.cur + builtins.substring nextIdx 1 s;
+                inWord = true;
+              }
+            ) (idx + 2)
+          else
+            step (
+              acc
+              // {
+                cur = acc.cur + ch;
+                inWord = true;
+              }
+            ) nextIdx;
     in
-    pkgs.fetchurl {
-      name = "crate-${pkg.name}-${pkg.version}.tar.gz";
-      url = "${downloadUrl}/${pkg.name}/${pkg.version}/download";
-      sha256 = pkg.checksum;
-    };
+    step {
+      words = [ ];
+      cur = "";
+      inWord = false;
+      quote = "";
+    } 0;
 
-  unpackedRegistryCrate =
-    pkg:
-    let
-      crateTarball = registryCrateTarball pkg;
-    in
-    pkgs.runCommand "${pkg.name}-${pkg.version}"
-      {
-        strictDeps = true;
-        __structuredAttrs = true;
-      }
-      ''
-        mkdir $out
-        tar xf "${crateTarball}" -C $out --strip-components=1
-      '';
-
-  # Extract the commit SHA after `#` from a Cargo.lock `git+...#<sha>` source.
-  gitRevOf =
-    source:
-    let
-      parts = builtins.match ''git\+[^#]+#(.+)'' source;
-    in
-    if parts == null then null else builtins.head parts;
-
-  # Mirror nixpkgs `importCargoLock`: one `outputHashes."name-version"` entry
-  # applies to every crate fetched from the same git commit SHA (e.g. a
-  # multi-crate git workspace like `libghostty-vt` + `libghostty-vt-sys`).
-  gitRevByNameVer = builtins.listToAttrs (
-    map (pkg: {
-      name = "${pkg.name}-${pkg.version}";
-      value = gitRevOf pkg.source;
-    }) (builtins.filter (pkg: pkg ? source && lib.hasPrefix "git+" pkg.source) (lock.package or [ ]))
-  );
-
-  outputHashByGitRev = builtins.listToAttrs (
-    builtins.filter (x: x.name != null) (
-      lib.mapAttrsToList (nameVer: hash: {
-        name = gitRevByNameVer.${nameVer} or null;
-        value = hash;
-      }) outputHashes
-    )
-  );
-
-  # Fetch each git crate in isolation via a 1-package lockfile so unrelated
-  # crates.io bumps in Cargo.lock never invalidate git crates (e.g. gpui).
-  unpackedGitCrate =
-    pkg:
-    let
-      hashKey = "${pkg.name}-${pkg.version}";
-      rev = gitRevOf pkg.source;
-      resolvedHash =
-        outputHashes.${hashKey}
-          or (if rev != null && outputHashByGitRev ? ${rev} then outputHashByGitRev.${rev} else null);
-      singleLock = ''
-        version = ${toString (lock.version or 3)}
-
-        [[package]]
-        name = ${builtins.toJSON pkg.name}
-        version = ${builtins.toJSON pkg.version}
-        source = ${builtins.toJSON pkg.source}
-      '';
-      singleVendor = rustPlatform.importCargoLock {
-        lockFileContents = singleLock;
-        outputHashes = lib.optionalAttrs (resolvedHash != null) {
-          ${hashKey} = resolvedHash;
-        };
-      };
-    in
-    pkgs.runCommand "git-crate-${pkg.name}-${pkg.version}" { strictDeps = true; } ''
-      if [ -d "${singleVendor}/${pkg.name}-${pkg.version}" ]; then
-        cp -R "${singleVendor}/${pkg.name}-${pkg.version}" "$out"
-      else
-        match="$(find "${singleVendor}" -maxdepth 1 -mindepth 1 -type d ! -name '.cargo' | head -n 1)"
-        if [ -z "$match" ]; then
-          echo "build-graph.nix: git crate ${pkg.name}-${pkg.version} not found" >&2
-          exit 1
-        fi
-        cp -R "$match" "$out"
-      fi
-    '';
-
-  unpackedRegistryByKey = builtins.mapAttrs (
-    _: pkg:
-    if pkg ? source && (lib.hasPrefix "registry+" pkg.source || lib.hasPrefix "sparse+" pkg.source) then
-      unpackedRegistryCrate pkg
-    else
-      null
-  ) byKey;
-
-  tarballRegistryByKey = builtins.mapAttrs (
-    _: pkg:
-    if pkg ? source && (lib.hasPrefix "registry+" pkg.source || lib.hasPrefix "sparse+" pkg.source) then
-      registryCrateTarball pkg
-    else
-      null
-  ) byKey;
-
-  unpackedGitByKey = builtins.mapAttrs (
-    _: pkg: if pkg ? source && lib.hasPrefix "git+" pkg.source then unpackedGitCrate pkg else null
-  ) byKey;
+  parsedRustflags = splitShellWords rustflags;
+  parsedLinkRustflags = splitShellWords linkRustflags;
 
   # Per-workspace-member filtered source: includes all non-.rs workspace assets
   # (.sqlx/, migrations/, Cargo.toml, json/sql files) plus ONLY this member's
@@ -737,11 +691,11 @@ let
       ++ lib.concatMap (drv: [
         "-L"
         "dependency=${drv}"
-      ]) transDrvs;
+      ]) transDrvs
+      ++ lib.optionals (!u.host) parsedRustflags
+      ++ lib.optionals (!u.host && useRlibs) parsedLinkRustflags;
 
       coneBuildInputs = builtins.attrValues transBuildInputSets.${toString i};
-      extraRustflags = if u.host then "" else rustflags;
-      extraLinkRustflags = if !u.host && useRlibs then linkRustflags else "";
       isCdylib = builtins.elem "cdylib" u.crate_types;
     in
     mkDrv {
@@ -810,16 +764,6 @@ let
             cat "${bdrv}/link-search.args" >> "$argsfile"
           '') transBuildRunDrvs
         )}
-        ${lib.optionalString (extraRustflags != "") ''
-          eval "set -- ${lib.escapeShellArg extraRustflags}"
-          eval "set -- $1"
-          printf '%s\n' "$@" >> "$argsfile"
-        ''}
-        ${lib.optionalString (extraLinkRustflags != "") ''
-          eval "set -- ${lib.escapeShellArg extraLinkRustflags}"
-          eval "set -- $1"
-          printf '%s\n' "$@" >> "$argsfile"
-        ''}
         cd "${cwdExpr}"
         ${
           if isPath then

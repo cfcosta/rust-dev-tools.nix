@@ -139,10 +139,74 @@ if [ "${#features[@]}" -gt 0 ]; then
   export CARGO_CFG_FEATURE="$feat_csv"
 fi
 
+# Quote-aware, injection-safe shell word splitter (no `eval`).
+# Populates global array `SPLIT_WORDS`.
+split_shell_words() {
+  local s="$1"
+  local len="${#s}"
+  local i=0 ch="" cur="" in_word=0 quote=""
+  SPLIT_WORDS=()
+  while [ "$i" -lt "$len" ]; do
+    ch="${s:$i:1}"
+    i=$((i + 1))
+    if [ -n "$quote" ]; then
+      if [ "$quote" = "'" ]; then
+        if [ "$ch" = "'" ]; then
+          quote=""
+        else
+          cur+="$ch"
+        fi
+      else
+        if [ "$ch" = '"' ]; then
+          quote=""
+        elif [ "$ch" = '\' ] && [ "$i" -lt "$len" ]; then
+          local next="${s:$i:1}"
+          if [ "$next" = '"' ] || [ "$next" = '\' ]; then
+            cur+="$next"
+            i=$((i + 1))
+          else
+            cur+="$ch"
+          fi
+        else
+          cur+="$ch"
+        fi
+      fi
+    else
+      case "$ch" in
+        ' ' | $'\t' | $'\n' | $'\r')
+          if [ "$in_word" = "1" ]; then
+            SPLIT_WORDS+=("$cur")
+            cur=""
+            in_word=0
+          fi
+          ;;
+        "'" | '"')
+          quote="$ch"
+          in_word=1
+          ;;
+        '\')
+          in_word=1
+          if [ "$i" -lt "$len" ]; then
+            cur+="${s:$i:1}"
+            i=$((i + 1))
+          fi
+          ;;
+        *)
+          cur+="$ch"
+          in_word=1
+          ;;
+      esac
+    fi
+  done
+  if [ "$in_word" = "1" ]; then
+    SPLIT_WORDS+=("$cur")
+  fi
+}
+
 if [ -n "$rustflags" ]; then
-  eval "set -- $rustflags"
+  split_shell_words "$rustflags"
   encoded=""
-  for tok in "$@"; do
+  for tok in "${SPLIT_WORDS[@]}"; do
     if [ -n "$encoded" ]; then
       encoded="${encoded}"$'\x1f'"${tok}"
     else
@@ -227,18 +291,20 @@ while IFS= read -r raw || [ -n "$raw" ]; do
       printf '%s\n%s\n' "-L" "$val" >>"$out_dir/link-search.args"
       ;;
     rustc-flags)
-      eval "set -- $val"
-      while [ $# -gt 0 ]; do
-        tok="$1"
-        shift
-        if [ "$tok" = "-l" ] && [ $# -gt 0 ]; then
-          arg="${1//"$work_out"/"$final_build_out"}"
-          shift
+      split_shell_words "$val"
+      idx=0
+      nwords="${#SPLIT_WORDS[@]}"
+      while [ "$idx" -lt "$nwords" ]; do
+        tok="${SPLIT_WORDS[$idx]}"
+        idx=$((idx + 1))
+        if [ "$tok" = "-l" ] && [ "$idx" -lt "$nwords" ]; then
+          arg="${SPLIT_WORDS[$idx]//"$work_out"/"$final_build_out"}"
+          idx=$((idx + 1))
           printf '%s\n%s\n' "-l" "$arg" >>"$out_dir/rustc.args"
           printf '%s\n%s\n' "-l" "$arg" >>"$out_dir/rustdoc.args"
-        elif [ "$tok" = "-L" ] && [ $# -gt 0 ]; then
-          arg="${1//"$work_out"/"$final_build_out"}"
-          shift
+        elif [ "$tok" = "-L" ] && [ "$idx" -lt "$nwords" ]; then
+          arg="${SPLIT_WORDS[$idx]//"$work_out"/"$final_build_out"}"
+          idx=$((idx + 1))
           printf '%s\n%s\n' "-L" "$arg" >>"$out_dir/rustc.args"
           printf '%s\n%s\n' "-L" "$arg" >>"$out_dir/rustdoc.args"
           printf '%s\n%s\n' "-L" "$arg" >>"$out_dir/link-search.args"
