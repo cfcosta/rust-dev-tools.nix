@@ -46,18 +46,35 @@ let
     "sparse+https://index.crates.io/" = "https://static.crates.io/crates";
   };
 
-  unpackedRegistryCrate =
+  registryCrateTarball =
     pkg:
     let
       registryIndexUrl = lib.removePrefix "registry+" pkg.source;
       downloadUrl =
         registries.${registryIndexUrl}
           or (throw "build-graph.nix: unsupported registry source: ${pkg.source}");
-      crateTarball = pkgs.fetchurl {
-        name = "crate-${pkg.name}-${pkg.version}.tar.gz";
-        url = "${downloadUrl}/${pkg.name}/${pkg.version}/download";
-        sha256 = pkg.checksum;
-      };
+    in
+    pkgs.fetchurl {
+      name = "crate-${pkg.name}-${pkg.version}.tar.gz";
+      url = "${downloadUrl}/${pkg.name}/${pkg.version}/download";
+      sha256 = pkg.checksum;
+    };
+
+  # Only registry crates with a `build.rs` need a persistent unpacked store
+  # path (so `DEP_*_INCLUDE` / `rustc-link-search` referencing
+  # `CARGO_MANIFEST_DIR` remain valid in downstream derivations). All other
+  # registry crates (~88%) unpack their tarball inline inside `mkCompile`.
+  hasBuildScriptByKey = builtins.listToAttrs (
+    map (u: {
+      name = "${u.pkg_name} ${u.pkg_version}";
+      value = true;
+    }) (builtins.filter (u: u.is_run_custom_build) units)
+  );
+
+  unpackedRegistryCrate =
+    pkg:
+    let
+      crateTarball = registryCrateTarball pkg;
     in
     pkgs.runCommand "${pkg.name}-${pkg.version}"
       {
@@ -134,12 +151,24 @@ let
       fi
     '';
 
-  unpackedExternalByKey = builtins.mapAttrs (
-    _: pkg:
+  externalSrcByKey = builtins.mapAttrs (
+    key: pkg:
     if pkg ? source && (lib.hasPrefix "registry+" pkg.source || lib.hasPrefix "sparse+" pkg.source) then
-      unpackedRegistryCrate pkg
+      if hasBuildScriptByKey ? ${key} then
+        {
+          isTarball = false;
+          path = unpackedRegistryCrate pkg;
+        }
+      else
+        {
+          isTarball = true;
+          path = registryCrateTarball pkg;
+        }
     else if pkg ? source && lib.hasPrefix "git+" pkg.source then
-      unpackedGitCrate pkg
+      {
+        isTarball = false;
+        path = unpackedGitCrate pkg;
+      }
     else
       null
   ) byKey;
@@ -285,12 +314,34 @@ let
     ) units
   );
 
+  # Memoized transitive build-script-run derivations per unit (keyed by unit
+  # index string -> buildRunDrv) so linking crates and doctests collect
+  # `link_search` paths directly from the handful of `-sys` build runs instead
+  # of opening every transitive crate's `unit-meta.json`.
+  transBuildRunSets = builtins.listToAttrs (
+    lib.imap0 (i: u: {
+      name = toString i;
+      value = lib.foldl' (
+        acc: d:
+        if d.is_build_script_run then
+          acc
+          // {
+            "${toString d.index}" = buildRunDrvs.${toString d.index};
+          }
+        else if d.is_proc_macro || d.is_bin_dep then
+          acc
+        else
+          acc // transBuildRunSets.${toString d.index}
+      ) { } u.deps;
+    }) units
+  );
+
   srcForUnit =
     u:
     if u.kind == "path" then
       workspaceSrcByRelDir.${u.rel_dir} or src
     else
-      unpackedExternalByKey."${u.pkg_name} ${u.pkg_version}";
+      externalSrcByKey."${u.pkg_name} ${u.pkg_version}";
 
   # Strip fields that shouldn't invalidate external crates across projects
   # (like local unit `id` and workspace `pkg_id`).
@@ -353,7 +404,7 @@ let
         if isPath then
           (if u.rel_dir == "" then "$NIX_BUILD_TOP/ws" else "$NIX_BUILD_TOP/ws/${u.rel_dir}")
         else
-          "${crateSrc}";
+          "${crateSrc.path}";
     in
     pkgs.stdenv.mkDerivation {
       pname = "rust-build-run-${u.pkg_name}${lib.optionalString u.host "-host"}";
@@ -409,14 +460,20 @@ let
       directExternDeps = builtins.filter (d: !d.is_build_script_run && !d.is_bin_dep) u.deps;
       binDeps = builtins.filter (d: d.is_bin_dep) u.deps;
       transDrvs = builtins.attrValues transSets.${toString i};
+      transBuildRunDrvs = builtins.attrValues transBuildRunSets.${toString i};
 
       directExternArgs = lib.concatMapStringsSep " " (
         d:
         "--direct-extern ${lib.escapeShellArg "${d.extern_name}:${if d.noprelude then "1" else "0"}=${crateDrvs.${toString d.index}}/unit-meta.json"}"
       ) directExternDeps;
-      transMetaArgs = lib.concatMapStringsSep " " (
-        drv: "--transitive-meta ${lib.escapeShellArg "${drv}/unit-meta.json"}"
+      depDirArgs = lib.concatMapStringsSep " " (
+        drv: "--dep-dir ${lib.escapeShellArg "${drv}"}"
       ) transDrvs;
+      transBuildMetaArgs = lib.optionalString useRlibs (
+        lib.concatMapStringsSep " " (
+          bdrv: "--transitive-build-meta ${lib.escapeShellArg "${bdrv}/build-meta.json"}"
+        ) transBuildRunDrvs
+      );
       binDepArgs = lib.concatMapStringsSep " " (
         d:
         let
@@ -442,12 +499,21 @@ let
         else
           "";
 
+      unpackTarball = !isPath && crateSrc.isTarball;
       manifestDirExpr =
         if isPath then
           (if u.rel_dir == "" then "$NIX_BUILD_TOP/ws" else "$NIX_BUILD_TOP/ws/${u.rel_dir}")
+        else if unpackTarball then
+          "$NIX_BUILD_TOP/crate-src"
         else
-          "${crateSrc}";
-      cwdExpr = if isPath then "$NIX_BUILD_TOP/ws" else "${crateSrc}";
+          "${crateSrc.path}";
+      cwdExpr =
+        if isPath then
+          "$NIX_BUILD_TOP/ws"
+        else if unpackTarball then
+          "$NIX_BUILD_TOP/crate-src"
+        else
+          "${crateSrc.path}";
       coneBuildInputs = builtins.attrValues transBuildInputSets.${toString i};
     in
     mkDrv {
@@ -475,12 +541,17 @@ let
         ];
       buildPhase = ''
         ${lib.optionalString isPath (stageWorkspaceScript crateSrc)}
+        ${lib.optionalString unpackTarball ''
+          mkdir -p "$NIX_BUILD_TOP/crate-src"
+          tar xf "${crateSrc.path}" -C "$NIX_BUILD_TOP/crate-src" --strip-components=1
+        ''}
         ${ov.preBuild}
         ${python}/bin/python ${driver} compile \
           --unit-json "$unitJsonPath" \
           --manifest-dir "${manifestDirExpr}" \
           --cwd "${cwdExpr}" \
           --rustc "${rust}/bin/rustc" \
+          --sysroot "${rust}" \
           --cargo "${rust}/bin/cargo" \
           --rustdoc "${rust}/bin/rustdoc" \
           --target ${lib.escapeShellArg target} \
@@ -493,7 +564,8 @@ let
             ) "--build-meta ${lib.escapeShellArg "${ownBuildRunDrv}/build-meta.json"}"
           } \
           ${directExternArgs} \
-          ${transMetaArgs} \
+          ${depDirArgs} \
+          ${transBuildMetaArgs} \
           ${binDepArgs} \
           ${lib.optionalString isPath "--use-rustc-wrapper"} \
           --out "$out"
@@ -575,13 +647,17 @@ let
         if ownBuildRunDep != null then buildRunDrvs.${toString ownBuildRunDep.index} else null;
       directExternDeps = builtins.filter (d: !d.is_build_script_run && !d.is_bin_dep) u.deps;
       transDrvs = builtins.attrValues transSets.${toString i};
+      transBuildRunDrvs = builtins.attrValues transBuildRunSets.${toString i};
       directExternArgs = lib.concatMapStringsSep " " (
         d:
         "--direct-extern ${lib.escapeShellArg "${d.extern_name}:${if d.noprelude then "1" else "0"}=${crateDrvs.${toString d.index}}/unit-meta.json"}"
       ) directExternDeps;
-      transMetaArgs = lib.concatMapStringsSep " " (
-        drv: "--transitive-meta ${lib.escapeShellArg "${drv}/unit-meta.json"}"
+      depDirArgs = lib.concatMapStringsSep " " (
+        drv: "--dep-dir ${lib.escapeShellArg "${drv}"}"
       ) transDrvs;
+      transBuildMetaArgs = lib.concatMapStringsSep " " (
+        bdrv: "--transitive-build-meta ${lib.escapeShellArg "${bdrv}/build-meta.json"}"
+      ) transBuildRunDrvs;
       manifestDirExpr = if u.rel_dir == "" then "$NIX_BUILD_TOP/ws" else "$NIX_BUILD_TOP/ws/${u.rel_dir}";
     in
     pkgs.stdenv.mkDerivation {
@@ -620,7 +696,8 @@ let
             ) "--build-meta ${lib.escapeShellArg "${ownBuildRunDrv}/build-meta.json"}"
           } \
           ${directExternArgs} \
-          ${transMetaArgs} \
+          ${depDirArgs} \
+          ${transBuildMetaArgs} \
           --out "$out"
       '';
       installPhase = "true";

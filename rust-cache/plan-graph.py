@@ -76,7 +76,7 @@ def parse_lto(raw):
     return str(raw).lower()
 
 
-def normalize_profile(raw_profile, is_host, is_build_script, crate_types, mode):
+def normalize_profile(raw_profile, is_host, is_build_script, crate_types, mode, has_tests):
     opt_level = str(raw_profile.get("opt_level", "0"))
     cgu = raw_profile.get("codegen_units")
     debuginfo = parse_debuginfo(raw_profile.get("debuginfo", 0))
@@ -86,24 +86,37 @@ def normalize_profile(raw_profile, is_host, is_build_script, crate_types, mode):
     strip = parse_strip(raw_profile.get("strip", "none"))
     raw_lto = parse_lto(raw_profile.get("lto", "off"))
 
-    # Cargo's LTO rules normalized per-unit so identical rlibs always match:
+    # Cargo's LTO rules normalized per-unit:
     # - Host crates and build scripts never use LTO.
-    # - rlib/lib units under thin/fat LTO embed bitcode (`-C embed-bitcode=yes`)
-    #   and NEVER use `-C linker-plugin-lto`, so they work for bins, tests, AND
-    #   mixed `cdylib+rlib` crates (like `redb`) with one identical hash.
+    # - When `doCheck = false` (`not has_tests`), pure `lib`/`rlib` target
+    #   crates under thin/fat LTO use `-C linker-plugin-lto` (matching Cargo),
+    #   skipping native machine codegen and emitting LLVM bitcode + metadata.
+    # - Mixed `cdylib+rlib` crates (like `redb`) or builds with tests use
+    #   `-C embed-bitcode=yes` so both LTO bins and non-LTO tests link cleanly.
     # - Final linkable targets (`bin`, `cdylib`, `staticlib`, `test`) apply LTO
     #   only when `rlib`/`lib` is NOT also emitted in the same rustc invocation.
     is_rlib_like = any(ct in ("lib", "rlib") for ct in crate_types) and mode == "build"
+    is_pure_rlib = (
+        bool(crate_types)
+        and all(ct in ("lib", "rlib") for ct in crate_types)
+        and mode == "build"
+    )
+    linker_plugin_lto = False
     if is_host or is_build_script:
         lto = "off"
         embed_bitcode = False
     elif raw_lto in ("thin", "fat"):
-        embed_bitcode = True
-        if is_rlib_like:
+        if is_pure_rlib and not has_tests:
+            lto = "off"
+            embed_bitcode = False
+            linker_plugin_lto = True
+        elif is_rlib_like:
             # rustc forbids `-C lto` when emitting rlib (including cdylib+rlib).
             lto = "off"
+            embed_bitcode = True
         else:
             lto = raw_lto
+            embed_bitcode = True
     else:
         lto = "off"
         embed_bitcode = False
@@ -119,6 +132,7 @@ def normalize_profile(raw_profile, is_host, is_build_script, crate_types, mode):
         "strip": strip,
         "lto": lto,
         "embed_bitcode": embed_bitcode,
+        "linker_plugin_lto": linker_plugin_lto,
     }
 
 
@@ -213,6 +227,7 @@ def build_plan(metadata, workspace_root, build_graph, test_graph):
                 is_build_script=is_build_script,
                 crate_types=crate_types,
                 mode=mode,
+                has_tests=test_graph is not None,
             )
 
             # Visit dependencies first

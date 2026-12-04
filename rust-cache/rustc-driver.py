@@ -266,24 +266,17 @@ def cmd_run_build_script(args):
         json.dump(parsed, f, indent=1, sort_keys=True)
 
 
-def collect_transitive_deps(dep_meta_paths):
-    """Collect transitive unit-meta.json entries (directories and native -L paths)."""
-    dep_dirs = []
-    seen_dirs = set()
+def collect_native_search(build_meta_paths):
+    """Collect deduplicated native `-L` paths from transitive build-meta.json files."""
     native_search = []
     seen_search = set()
-
-    for p in dep_meta_paths:
+    for p in build_meta_paths:
         meta = json.load(open(p))
-        d = str(pathlib.Path(p).parent)
-        if d not in seen_dirs:
-            seen_dirs.add(d)
-            dep_dirs.append(d)
-        for s in meta.get("native_link_search", []):
+        for s in meta.get("link_search", []):
             if s not in seen_search:
                 seen_search.add(s)
                 native_search.append(s)
-    return dep_dirs, native_search
+    return native_search
 
 
 def cmd_compile(args):
@@ -299,7 +292,11 @@ def cmd_compile(args):
     except ValueError:
         src_arg = str(src_file)
 
-    sysroot = subprocess.check_output([args.rustc, "--print=sysroot"], text=True).strip()
+    sysroot = (
+        args.sysroot
+        if args.sysroot
+        else subprocess.check_output([args.rustc, "--print=sysroot"], text=True).strip()
+    )
 
     env = os.environ.copy()
     env.update(common_cargo_env(unit, args.rustc, args.cargo, args.rustdoc, manifest_dir))
@@ -359,6 +356,8 @@ def cmd_compile(args):
 
     if profile["lto"] in ("thin", "fat"):
         rustc_args += ["-C", f"lto={profile['lto']}"]
+    elif profile.get("linker_plugin_lto"):
+        rustc_args += ["-C", "linker-plugin-lto"]
     elif profile["embed_bitcode"]:
         rustc_args += ["-C", "embed-bitcode=yes"]
     elif not unit["host"] and not unit["is_build_script"] and not unit["is_proc_macro"]:
@@ -423,20 +422,22 @@ def cmd_compile(args):
         prefix = "noprelude:" if noprelude else ""
         rustc_args += ["--extern", f"{prefix}{extern_name}={artifact_path}"]
 
-    dep_dirs, native_search = collect_transitive_deps(args.transitive_meta)
-    for d in dep_dirs:
-        rustc_args += ["-L", f"dependency={d}"]
+    seen_dirs = set()
+    for d in args.dep_dir:
+        if d not in seen_dirs:
+            seen_dirs.add(d)
+            rustc_args += ["-L", f"dependency={d}"]
 
-    own_native_search = list(native_search)
+    seen_search = set()
     if build_meta:
         for cfg in build_meta.get("cfgs", []):
             rustc_args += ["--cfg", cfg]
         for ccfg in build_meta.get("check_cfgs", []):
             rustc_args += ["--check-cfg", ccfg]
         for ls in build_meta.get("link_search", []):
-            rustc_args += ["-L", ls]
-            if ls not in own_native_search:
-                own_native_search.append(ls)
+            if ls not in seen_search:
+                seen_search.add(ls)
+                rustc_args += ["-L", ls]
         for ll in build_meta.get("link_libs", []):
             rustc_args += ["-l", ll]
         if unit["needs_rlib_deps"]:
@@ -455,8 +456,10 @@ def cmd_compile(args):
                     rustc_args += ["-C", f"link-arg={la}"]
 
     if unit["needs_rlib_deps"]:
-        for ls in native_search:
-            rustc_args += ["-L", ls]
+        for ls in collect_native_search(args.transitive_build_meta):
+            if ls not in seen_search:
+                seen_search.add(ls)
+                rustc_args += ["-L", ls]
 
     if not unit["host"] and args.rustflags:
         rustc_args += shlex.split(args.rustflags)
@@ -511,7 +514,6 @@ def cmd_compile(args):
         "proc_macro_path": proc_macro_path,
         "executable": executable,
         "artifacts": artifacts,
-        "native_link_search": own_native_search,
     }
     with open(out_dir / "unit-meta.json", "w") as f:
         json.dump(unit_meta, f, indent=1, sort_keys=True)
@@ -697,19 +699,26 @@ def cmd_run_doctest(args):
         prefix = "noprelude:" if noprelude else ""
         rustdoc_args += ["--extern", f"{prefix}{extern_name}={artifact_path}"]
 
-    dep_dirs, native_search = collect_transitive_deps(args.transitive_meta)
-    for d in dep_dirs:
-        rustdoc_args += ["-L", f"dependency={d}"]
-    for ls in native_search:
-        rustdoc_args += ["-L", ls]
+    seen_dirs = set()
+    for d in args.dep_dir:
+        if d not in seen_dirs:
+            seen_dirs.add(d)
+            rustdoc_args += ["-L", f"dependency={d}"]
 
+    seen_search = set()
     if build_meta:
         for cfg in build_meta.get("cfgs", []):
             rustdoc_args += ["--cfg", cfg]
         for ls in build_meta.get("link_search", []):
-            rustdoc_args += ["-L", ls]
+            if ls not in seen_search:
+                seen_search.add(ls)
+                rustdoc_args += ["-L", ls]
         for ll in build_meta.get("link_libs", []):
             rustdoc_args += ["-l", ll]
+    for ls in collect_native_search(args.transitive_build_meta):
+        if ls not in seen_search:
+            seen_search.add(ls)
+            rustdoc_args += ["-L", ls]
 
     print(f"Running doctests {unit['pkg_name']} ({unit['crate_name']})", flush=True)
     proc = subprocess.run([args.rustdoc] + rustdoc_args, cwd=str(cwd), env=env)
@@ -741,6 +750,7 @@ def main():
     p_c.add_argument("--manifest-dir", required=True)
     p_c.add_argument("--cwd", default="")
     p_c.add_argument("--rustc", required=True)
+    p_c.add_argument("--sysroot", default="")
     p_c.add_argument("--cargo", required=True)
     p_c.add_argument("--rustdoc", required=True)
     p_c.add_argument("--target", required=True)
@@ -749,7 +759,8 @@ def main():
     p_c.add_argument("--link-rustflags", default="")
     p_c.add_argument("--build-meta", default="")
     p_c.add_argument("--direct-extern", action="append", default=[])
-    p_c.add_argument("--transitive-meta", action="append", default=[])
+    p_c.add_argument("--dep-dir", action="append", default=[])
+    p_c.add_argument("--transitive-build-meta", action="append", default=[])
     p_c.add_argument("--bin-dep", action="append", default=[])
     p_c.add_argument("--use-rustc-wrapper", action="store_true")
     p_c.add_argument("--out", required=True)
@@ -778,7 +789,8 @@ def main():
     p_dt.add_argument("--linker", default="")
     p_dt.add_argument("--build-meta", default="")
     p_dt.add_argument("--direct-extern", action="append", default=[])
-    p_dt.add_argument("--transitive-meta", action="append", default=[])
+    p_dt.add_argument("--dep-dir", action="append", default=[])
+    p_dt.add_argument("--transitive-build-meta", action="append", default=[])
     p_dt.add_argument("--out", required=True)
 
     args = parser.parse_args()
