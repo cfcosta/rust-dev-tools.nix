@@ -69,12 +69,43 @@ let
         tar xf "${crateTarball}" -C $out --strip-components=1
       '';
 
+  # Extract the commit SHA after `#` from a Cargo.lock `git+...#<sha>` source.
+  gitRevOf =
+    source:
+    let
+      parts = builtins.match ''git\+[^#]+#(.+)'' source;
+    in
+    if parts == null then null else builtins.head parts;
+
+  # Mirror nixpkgs `importCargoLock`: one `outputHashes."name-version"` entry
+  # applies to every crate fetched from the same git commit SHA (e.g. a
+  # multi-crate git workspace like `libghostty-vt` + `libghostty-vt-sys`).
+  gitRevByNameVer = builtins.listToAttrs (
+    map (pkg: {
+      name = "${pkg.name}-${pkg.version}";
+      value = gitRevOf pkg.source;
+    }) (builtins.filter (pkg: pkg ? source && lib.hasPrefix "git+" pkg.source) (lock.package or [ ]))
+  );
+
+  outputHashByGitRev = builtins.listToAttrs (
+    builtins.filter (x: x.name != null) (
+      lib.mapAttrsToList (nameVer: hash: {
+        name = gitRevByNameVer.${nameVer} or null;
+        value = hash;
+      }) outputHashes
+    )
+  );
+
   # Fetch each git crate in isolation via a 1-package lockfile so unrelated
   # crates.io bumps in Cargo.lock never invalidate git crates (e.g. gpui).
   unpackedGitCrate =
     pkg:
     let
       hashKey = "${pkg.name}-${pkg.version}";
+      rev = gitRevOf pkg.source;
+      resolvedHash =
+        outputHashes.${hashKey}
+          or (if rev != null && outputHashByGitRev ? ${rev} then outputHashByGitRev.${rev} else null);
       singleLock = ''
         version = ${toString (lock.version or 3)}
 
@@ -85,8 +116,8 @@ let
       '';
       singleVendor = rustPlatform.importCargoLock {
         lockFileContents = singleLock;
-        outputHashes = lib.optionalAttrs (outputHashes ? ${hashKey}) {
-          ${hashKey} = outputHashes.${hashKey};
+        outputHashes = lib.optionalAttrs (resolvedHash != null) {
+          ${hashKey} = resolvedHash;
         };
       };
     in
