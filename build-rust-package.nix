@@ -74,29 +74,23 @@ let
     in
     if match == null then base else builtins.head match
   );
-  python = pkgs.python3.withPackages (ps: [ ps.toml ]);
-  makeSourcePy = builtins.path {
-    path = ./rust-cache/make-source.py;
-    name = "make-source.py";
-  };
-  makeVendorPy = builtins.path {
-    path = ./rust-cache/make-vendor.py;
-    name = "make-vendor.py";
-  };
-  planGraphPy = builtins.path {
-    path = ./rust-cache/plan-graph.py;
-    name = "plan-graph.py";
-  };
-  graphStubSource =
-    pkgs.runCommand "${sourceName}-graph-stub"
-      {
-        planJSON = builtins.toJSON plan;
-        passAsFile = [ "planJSON" ];
-      }
-      ''
-        ${python}/bin/python ${makeSourcePy} "$planJSONPath" "$out"
-        cp ${lockFile} "$out/Cargo.lock"
-      '';
+
+  writePlanFile = path: contents: ''
+    mkdir -p "$out/"$(dirname ${lib.escapeShellArg path})
+    printf '%s' ${lib.escapeShellArg contents} > "$out/"${lib.escapeShellArg path}
+  '';
+
+  graphStubSource = pkgs.runCommand "${sourceName}-graph-stub" { } ''
+    mkdir -p "$out"
+    ${lib.concatMapStrings (path: ''
+      mkdir -p "$out/"$(dirname ${lib.escapeShellArg path})
+      printf 'fn main() {}\n' > "$out/"${lib.escapeShellArg path}
+    '') plan.stubFiles}
+    ${lib.concatStrings (lib.mapAttrsToList writePlanFile plan.configs)}
+    ${lib.concatStrings (lib.mapAttrsToList writePlanFile plan.rawManifests)}
+    cp ${lockFile} "$out/Cargo.lock"
+  '';
+
   rootPackage = plan.manifests."Cargo.toml".package or { };
   packageName =
     if pname != null then
@@ -155,44 +149,111 @@ let
   compileRustflags = if explicitRustflags then env.RUSTFLAGS else "";
   linkRustflags = if explicitRustflags then "" else defaults.linkFlags or "";
 
-  autoGraphDrv =
-    pkgs.runCommand "${packageName}-build-graph.json"
+  # Deduplicated TSV lists for parallel pure-bash vendor assembly inside autoGraphDrv.
+  registryVendorRows =
+    (lib.foldl'
+      (
+        acc: entry:
+        let
+          base = "${entry.name}-${entry.version}";
+          dest = if acc.seen ? ${base} then "${base}-${toString acc.idx}" else base;
+        in
+        {
+          idx = acc.idx + 1;
+          seen = acc.seen // {
+            ${dest} = true;
+          };
+          rows = acc.rows ++ [ "${dest}\t${entry.checksum}\t${entry.tarball}" ];
+        }
+      )
       {
-        nativeBuildInputs = [
-          rust
-          pkgs.python3
-        ];
+        idx = 0;
+        seen = { };
+        rows = [ ];
+      }
+      crates.vendorPlan.registry
+    ).rows;
+
+  gitVendorRows = lib.imap0 (
+    i: g: "${g.name}-${g.version}-git-${toString i}\t${g.dir}"
+  ) crates.vendorPlan.git;
+
+  autoGraphDrv =
+    pkgs.runCommand "${packageName}-cargo-graph"
+      {
+        nativeBuildInputs = [ rust ];
         RUSTFLAGS = compileRustflags;
-        vendorPlanJSON = builtins.toJSON crates.vendorPlan;
-        passAsFile = [ "vendorPlanJSON" ];
+        registryVendorList =
+          lib.concatStringsSep "\n" registryVendorRows + lib.optionalString (registryVendorRows != [ ]) "\n";
+        gitVendorList =
+          lib.concatStringsSep "\n" gitVendorRows + lib.optionalString (gitVendorRows != [ ]) "\n";
+        passAsFile = [
+          "registryVendorList"
+          "gitVendorList"
+        ];
       }
       ''
         cp -R ${graphStubSource} "$NIX_BUILD_TOP/src"
         chmod -R u+w "$NIX_BUILD_TOP/src"
         cd "$NIX_BUILD_TOP/src"
         export CARGO_HOME="$NIX_BUILD_TOP/cargo-home"
-        mkdir -p "$CARGO_HOME"
-        ${pkgs.python3}/bin/python ${makeVendorPy} \
-          "$vendorPlanJSONPath" \
-          "$NIX_BUILD_TOP/vendor" \
-          "$CARGO_HOME/config.toml"
+        vendor_dir="$NIX_BUILD_TOP/vendor"
+        mkdir -p "$CARGO_HOME" "$vendor_dir"
+
+        jobs=$(( ''${NIX_BUILD_CORES:-4} * 2 ))
+        [ "$jobs" -gt 32 ] && jobs=32
+        [ "$jobs" -lt 1 ] && jobs=1
+        if [ -s "$registryVendorListPath" ]; then
+          export RDT_VENDOR_DIR="$vendor_dir"
+          xargs -r -P "$jobs" -n 3 bash -c '
+            mkdir -p "$RDT_VENDOR_DIR/$1"
+            tar xf "$3" -C "$RDT_VENDOR_DIR/$1" --strip-components=1
+            printf "{\"files\":{},\"package\":\"%s\"}" "$2" > "$RDT_VENDOR_DIR/$1/.cargo-checksum.json"
+          ' _ < "$registryVendorListPath"
+        fi
+
+        cat > "$CARGO_HOME/config.toml" <<EOF
+        [source.crates-io]
+        replace-with = "vendored-sources"
+
+        [source.vendored-sources]
+        directory = "$vendor_dir"
+        EOF
+
+        if [ -s "$gitVendorListPath" ]; then
+          declare -A seen_git_sources=()
+          while IFS=$'\t' read -r dest dir; do
+            [ -n "$dest" ] || continue
+            ln -s "$dir" "$vendor_dir/$dest"
+            if [ -f "$dir/.cargo-config" ]; then
+              header="$(grep -m1 '^\[source\.' "$dir/.cargo-config" || true)"
+              if [ -n "$header" ] && [ -z "''${seen_git_sources[$header]+x}" ]; then
+                seen_git_sources[$header]=1
+                printf '\n' >> "$CARGO_HOME/config.toml"
+                cat "$dir/.cargo-config" >> "$CARGO_HOME/config.toml"
+              fi
+            fi
+          done < "$gitVendorListPath"
+        fi
+
         cp ${lockFile} Cargo.lock
+        mkdir -p "$out"
+        printf '%s' "$NIX_BUILD_TOP/src" > "$out/workspace-root.txt"
         export __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS=nightly
-        ${cargo "metadata"} --locked --offline --format-version 1 ${featureArgs} > "$NIX_BUILD_TOP/metadata.json"
-        ${cargo "build"} ${buildArgs} --unit-graph -Z unstable-options > "$NIX_BUILD_TOP/build.json"
-        testArgs=()
+        ${cargo "metadata"} --locked --offline --format-version 1 ${featureArgs} > "$out/metadata.json"
+        ${cargo "build"} ${buildArgs} --unit-graph -Z unstable-options > "$out/build.json"
         ${lib.optionalString doCheck ''
-          ${cargo "test"} ${checkArgs} --no-run --unit-graph -Z unstable-options > "$NIX_BUILD_TOP/test.json"
-          testArgs=(--test-graph "$NIX_BUILD_TOP/test.json")
+          ${cargo "test"} ${checkArgs} --no-run --unit-graph -Z unstable-options > "$out/test.json"
         ''}
-        ${pkgs.python3}/bin/python ${planGraphPy} \
-          --metadata "$NIX_BUILD_TOP/metadata.json" \
-          --workspace-root "$NIX_BUILD_TOP/src" \
-          --build-graph "$NIX_BUILD_TOP/build.json" \
-          "''${testArgs[@]}" > "$out"
       '';
 
-  directGraph = lib.importJSON autoGraphDrv;
+  directGraph = import ./rust-cache/plan-graph.nix { inherit lib; } {
+    metadata = lib.importJSON "${autoGraphDrv}/metadata.json";
+    workspaceRoot = builtins.readFile "${autoGraphDrv}/workspace-root.txt";
+    buildGraph = lib.importJSON "${autoGraphDrv}/build.json";
+    testGraph = if doCheck then lib.importJSON "${autoGraphDrv}/test.json" else null;
+  };
+
   directBuilt = import ./rust-cache/build-graph.nix {
     inherit
       pkgs
@@ -242,30 +303,90 @@ let
     };
   };
 
-  buildUnitsJson = builtins.toJSON (
-    map (entry: {
-      pkg_id = entry.unit.pkg_id;
-      pkg_name = entry.unit.pkg_name;
-      target_name = entry.unit.target_name;
-      crate_name = entry.unit.crate_name;
-      crate_types = entry.unit.crate_types;
-      is_bin = entry.unit.is_bin;
-      is_workspace_member = entry.unit.is_workspace_member;
-      fresh = entry.unit.kind != "path";
-      drv_dir = if entry.unit.is_workspace_member then "${entry.drv}" else null;
-    }) directBuilt.allBuildUnits
-  );
-  installRootsJson = builtins.toJSON (
-    map (entry: {
-      target_name = entry.unit.target_name;
-      crate_name = entry.unit.crate_name;
-      crate_types = entry.unit.crate_types;
-      svh_seed = entry.unit.svh_seed;
-      is_bin = entry.unit.is_bin;
-      is_workspace_member = entry.unit.is_workspace_member;
-      drv_dir = "${entry.drv}";
-    }) directBuilt.buildRootDrvs
-  );
+  hostSharedExt = pkgs.stdenv.buildPlatform.extensions.sharedLibrary;
+  targetSharedExt = pkgs.stdenv.hostPlatform.extensions.sharedLibrary;
+
+  unitFilenames =
+    u: drv:
+    if !u.is_workspace_member then
+      [ ]
+    else if u.is_bin then
+      [ "${drv}/${u.crate_name}" ]
+    else if u.is_proc_macro then
+      [ "${drv}/lib${u.crate_name}-${u.svh_seed}${hostSharedExt}" ]
+    else
+      lib.concatMap (
+        ct:
+        if ct == "lib" || ct == "rlib" then
+          [
+            "${drv}/lib${u.crate_name}-${u.svh_seed}.rlib"
+            "${drv}/lib${u.crate_name}-${u.svh_seed}.rmeta"
+          ]
+        else if ct == "cdylib" || ct == "dylib" then
+          [ "${drv}/lib${u.crate_name}-${u.svh_seed}${targetSharedExt}" ]
+        else if ct == "staticlib" then
+          [ "${drv}/lib${u.crate_name}-${u.svh_seed}.a" ]
+        else
+          [ ]
+      ) u.crate_types;
+
+  cargoBuildLogContent = lib.concatMapStrings (
+    entry:
+    let
+      u = entry.unit;
+    in
+    builtins.toJSON {
+      reason = "compiler-artifact";
+      package_id = u.pkg_id;
+      target = {
+        name = u.target_name;
+        crate_types = u.crate_types;
+      };
+      filenames = unitFilenames u entry.drv;
+      executable = if u.is_workspace_member && u.is_bin then "${entry.drv}/${u.crate_name}" else null;
+      fresh = u.kind != "path";
+    }
+    + "\n"
+  ) directBuilt.allBuildUnits;
+
+  installEntries = lib.concatMap (
+    entry:
+    let
+      u = entry.unit;
+      drv = entry.drv;
+    in
+    if !u.is_workspace_member then
+      [ ]
+    else
+      lib.optional u.is_bin {
+        subdir = "bin";
+        src = "${drv}/${u.crate_name}";
+        dst = u.target_name;
+      }
+      ++ lib.concatMap (
+        ct:
+        if ct == "cdylib" || ct == "dylib" then
+          [
+            {
+              subdir = "lib";
+              src = "${drv}/lib${u.crate_name}-${u.svh_seed}${targetSharedExt}";
+              dst = "lib${u.crate_name}${targetSharedExt}";
+            }
+          ]
+        else if ct == "staticlib" then
+          [
+            {
+              subdir = "lib";
+              src = "${drv}/lib${u.crate_name}-${u.svh_seed}.a";
+              dst = "lib${u.crate_name}.a";
+            }
+          ]
+        else
+          [ ]
+      ) u.crate_types
+  ) directBuilt.buildRootDrvs;
+
+  installPlanList = lib.concatMapStrings (e: "${e.subdir}\t${e.src}\t${e.dst}\n") installEntries;
   checkResultPaths = directBuilt.testRunDrvs ++ directBuilt.doctestRunDrvs;
 in
 assert lib.assertMsg (
@@ -317,14 +438,12 @@ pkgs.stdenv.mkDerivation (
       ++ nativeBuildInputs
       ++ [
         rust
-        pkgs.python3
       ];
-    rdtBuildUnits = buildUnitsJson;
-    rdtInstallRoots = installRootsJson;
+    inherit cargoBuildLogContent installPlanList;
     rdtCheckResults = lib.concatMapStrings (d: "${d}\n") checkResultPaths;
     passAsFile = [
-      "rdtBuildUnits"
-      "rdtInstallRoots"
+      "cargoBuildLogContent"
+      "installPlanList"
       "rdtCheckResults"
     ];
     configurePhase = ''
@@ -334,73 +453,21 @@ pkgs.stdenv.mkDerivation (
     buildPhase = ''
       runHook preBuild
       export cargoBuildLog="$NIX_BUILD_TOP/cargo-build.json"
-      ${pkgs.python3}/bin/python - "$rdtBuildUnitsPath" "$rdtInstallRootsPath" "$cargoBuildLog" "$NIX_BUILD_TOP/install-artifacts" <<'PY'
-      import json, os, pathlib, shutil, sys
-
-      build_units = json.load(open(sys.argv[1]))
-      install_roots = json.load(open(sys.argv[2]))
-      log_path = sys.argv[3]
-      out_dir = pathlib.Path(sys.argv[4])
-      out_dir.mkdir(parents=True, exist_ok=True)
-
-      def list_artifacts(drv_dir):
-          return sorted(str(p) for p in pathlib.Path(drv_dir).iterdir())
-
-      def find_executable(drv_dir, crate_name):
-          candidate = pathlib.Path(drv_dir) / crate_name
-          if candidate.is_file() and os.access(candidate, os.X_OK):
-              return str(candidate)
-          for p in sorted(pathlib.Path(drv_dir).iterdir()):
-              if p.is_file() and os.access(p, os.X_OK):
-                  return str(p)
-          return None
-
-      with open(log_path, "w") as log:
-          for u in build_units:
-              if u["drv_dir"]:
-                  filenames = list_artifacts(u["drv_dir"])
-                  executable = find_executable(u["drv_dir"], u["crate_name"]) if u["is_bin"] else None
-              else:
-                  filenames = []
-                  executable = None
-              record = {
-                  "reason": "compiler-artifact",
-                  "package_id": u["pkg_id"],
-                  "target": {
-                      "name": u["target_name"],
-                      "crate_types": u["crate_types"],
-                  },
-                  "filenames": filenames,
-                  "executable": executable,
-                  "fresh": u["fresh"],
-              }
-              log.write(json.dumps(record) + "\n")
-
-      seen = {}
-      for r in install_roots:
-          if not r["is_workspace_member"]:
-              continue
-          artifacts = list_artifacts(r["drv_dir"])
-          files = []
-          if r["is_bin"]:
-              exe = find_executable(r["drv_dir"], r["crate_name"])
-              if exe:
-                  files.append(("bin", exe, r["target_name"]))
-          if any(k in ("cdylib", "staticlib", "dylib") for k in r["crate_types"]):
-              svh = r.get("svh_seed", "")
-              for f in artifacts:
-                  if not f.endswith((".rlib", ".rmeta", ".d")):
-                      p = pathlib.Path(f)
-                      clean_name = p.name.replace(f"-{svh}", "") if svh else p.name
-                      files.append(("lib", f, clean_name))
-          for subdir, src_file, dst_name in files:
-              dst = out_dir / subdir / dst_name
-              if dst in seen and seen[dst] != src_file:
-                  raise ValueError(f"workspace artifacts collide at {dst}")
-              seen[dst] = src_file
-              dst.parent.mkdir(parents=True, exist_ok=True)
-              shutil.copy2(src_file, dst)
-      PY
+      cp "$cargoBuildLogContentPath" "$cargoBuildLog"
+      install_dir="$NIX_BUILD_TOP/install-artifacts"
+      mkdir -p "$install_dir"
+      declare -A seen_dst=()
+      while IFS=$'\t' read -r subdir src_file dst_name; do
+        [ -n "$subdir" ] || continue
+        dst="$install_dir/$subdir/$dst_name"
+        if [ -n "''${seen_dst[$dst]+x}" ] && [ "''${seen_dst[$dst]}" != "$src_file" ]; then
+          echo "workspace artifacts collide at $dst" >&2
+          exit 1
+        fi
+        seen_dst[$dst]="$src_file"
+        mkdir -p "$install_dir/$subdir"
+        cp -p "$src_file" "$dst"
+      done < "$installPlanListPath"
     '';
     checkPhase = ''
       while IFS= read -r _rdt_check; do
