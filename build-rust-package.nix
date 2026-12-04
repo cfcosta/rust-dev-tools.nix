@@ -299,14 +299,18 @@ let
           pkgs
           lib
           rust
+          rustPlatform
           target
           src
           graphStubSource
-          vendor
           crateOverrides
+          nativeCheckInputs
           preBuild
+          doCheck
+          useNextest
           ;
         inherit (lock) lockFileContents;
+        outputHashes = lock.outputHashes or { };
         env = generatedEnv;
         packageEnv = mergedEnv;
         rustflags = compileRustflags;
@@ -513,6 +517,8 @@ let
   directRustcPackage =
     if useDirectRustc then
       let
+        # Synthesize Cargo JSON log entries without pulling all external crate
+        # store paths into the final assembly derivation's input closure.
         buildUnitsJson = builtins.toJSON (
           map (entry: {
             pkg_id = entry.unit.pkg_id;
@@ -522,8 +528,8 @@ let
             crate_types = entry.unit.crate_types;
             is_workspace_member = entry.unit.is_workspace_member;
             fresh = entry.unit.kind != "path";
-            meta_path = "${entry.drv}/unit-meta.json";
-          }) (builtins.filter (e: e != null) directBuilt.allBuildUnits)
+            meta_path = if entry.unit.is_workspace_member then "${entry.drv}/unit-meta.json" else null;
+          }) directBuilt.allBuildUnits
         );
         installRootsJson = builtins.toJSON (
           map (entry: {
@@ -534,14 +540,7 @@ let
             meta_path = "${entry.drv}/unit-meta.json";
           }) directBuilt.buildRootDrvs
         );
-        testRootsJson = builtins.toJSON (
-          map (entry: {
-            pkg_name = entry.unit.pkg_name;
-            target_name = entry.unit.target_name;
-            rel_dir = entry.unit.rel_dir;
-            meta_path = "${entry.drv}/unit-meta.json";
-          }) directBuilt.testRootDrvs
-        );
+        checkResultPaths = directBuilt.testRunDrvs ++ directBuilt.doctestRunDrvs;
       in
       pkgs.stdenv.mkDerivation (
         {
@@ -577,14 +576,13 @@ let
               rust
               pkgs.python3
             ];
-          nativeCheckInputs = nativeCheckInputs ++ lib.optionals useNextest [ pkgs.cargo-nextest ];
           rdtBuildUnits = buildUnitsJson;
           rdtInstallRoots = installRootsJson;
-          rdtTestRoots = testRootsJson;
+          rdtCheckResults = lib.concatMapStrings (d: "${d}\n") checkResultPaths;
           passAsFile = [
             "rdtBuildUnits"
             "rdtInstallRoots"
-            "rdtTestRoots"
+            "rdtCheckResults"
           ];
           configurePhase = ''
             export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$PWD/target}"
@@ -598,7 +596,7 @@ let
             runHook preBuild
             export cargoBuildLog="$NIX_BUILD_TOP/cargo-build.json"
             ${pkgs.python3}/bin/python - "$rdtBuildUnitsPath" "$rdtInstallRootsPath" "$cargoBuildLog" "$NIX_BUILD_TOP/install-artifacts" <<'PY'
-            import json, os, pathlib, shutil, sys
+            import json, pathlib, shutil, sys
 
             build_units = json.load(open(sys.argv[1]))
             install_roots = json.load(open(sys.argv[2]))
@@ -608,7 +606,13 @@ let
 
             with open(log_path, "w") as log:
                 for u in build_units:
-                    meta = json.load(open(u["meta_path"]))
+                    if u["meta_path"]:
+                        meta = json.load(open(u["meta_path"]))
+                        filenames = meta.get("artifacts", [])
+                        executable = meta.get("executable")
+                    else:
+                        filenames = []
+                        executable = None
                     record = {
                         "reason": "compiler-artifact",
                         "package_id": u["pkg_id"],
@@ -616,8 +620,8 @@ let
                             "name": u["target_name"],
                             "crate_types": u["crate_types"],
                         },
-                        "filenames": meta.get("artifacts", []),
-                        "executable": meta.get("executable"),
+                        "filenames": filenames,
+                        "executable": executable,
                         "fresh": u["fresh"],
                     }
                     log.write(json.dumps(record) + "\n")
@@ -633,7 +637,6 @@ let
                 if any(k in ("cdylib", "staticlib", "dylib") for k in r["crate_types"]):
                     for f in meta.get("artifacts", []):
                         if not f.endswith((".rlib", ".rmeta", ".d")):
-                            # Strip -<svh> suffix from shared/static library names
                             p = pathlib.Path(f)
                             svh = meta.get("svh_seed", "")
                             clean_name = p.name.replace(f"-{svh}", "") if svh else p.name
@@ -648,28 +651,11 @@ let
             PY
           '';
           checkPhase = ''
-            export RUST_TEST_THREADS="''${RUST_TEST_THREADS:-$NIX_BUILD_CORES}"
-            ${lib.optionalString useNextest ''
-              export NEXTEST=1
-              export NEXTEST_RUN_ID="rdt-direct"
-            ''}
-            ${pkgs.python3}/bin/python - "$rdtTestRootsPath" "$PWD" <<'PY'
-            import json, os, pathlib, subprocess, sys
-
-            tests = json.load(open(sys.argv[1]))
-            ws_root = pathlib.Path(sys.argv[2]).resolve()
-            for t in tests:
-                meta = json.load(open(t["meta_path"]))
-                exe = meta.get("executable")
-                if not exe:
-                    continue
-                manifest_dir = ws_root / t["rel_dir"] if t["rel_dir"] else ws_root
-                env = os.environ.copy()
-                env["CARGO_MANIFEST_DIR"] = str(manifest_dir)
-                env["CARGO_PKG_NAME"] = t["pkg_name"]
-                print(f"Running test {t['pkg_name']} ({t['target_name']}): {exe}", flush=True)
-                subprocess.run([exe], cwd=str(manifest_dir), env=env, check=True)
-            PY
+            # Per-crate test and doctest derivations already ran in parallel and
+            # are cached independently by Nix; verify every check output exists.
+            while IFS= read -r _rdt_check; do
+              [ -n "$_rdt_check" ] && test -f "$_rdt_check"
+            done < "$rdtCheckResultsPath"
           '';
           installPhase = ''
             mkdir -p "$out"
@@ -680,7 +666,8 @@ let
           '';
           passthru = passthru // {
             cargoArtifacts = directCargoArtifacts;
-            crates = directBuilt.rlibDrvs;
+            crates = directBuilt.crateDrvs;
+            checks = checkResultPaths;
             unitPlan = unitSelection // {
               key = unitKey;
               inputs = unitInputs;

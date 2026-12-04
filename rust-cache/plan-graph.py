@@ -331,7 +331,6 @@ def build_plan(metadata, workspace_root, build_graph, test_graph):
                     "pkg_meta": pkg_meta,
                     "deps": deps,
                     "svh_seed": svh_seed,
-                    "has_downstream_rlib": False,
                 }
             )
             local_to_global[idx] = global_id
@@ -351,22 +350,6 @@ def build_plan(metadata, workspace_root, build_graph, test_graph):
                 doctest_roots.append(r)
             elif units_out[r]["is_test"]:
                 test_roots.append(r)
-
-    # Mark library units that have at least one downstream unit depending on them
-    # (so build-graph.nix can pipeline rmeta -> rlib for non-leaf optimized rlibs).
-    for u in units_out:
-        if u["is_run_custom_build"] or u["is_doctest"]:
-            continue
-        for d in u["deps"]:
-            dep = units_out[d["index"]]
-            if (
-                not dep["host"]
-                and not dep["needs_rlib_deps"]
-                and not dep["is_run_custom_build"]
-                and dep["mode"] == "build"
-                and dep["profile"]["opt_level"] != "0"
-            ):
-                dep["has_downstream_rlib"] = True
 
     return {
         "version": 2,
