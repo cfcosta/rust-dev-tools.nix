@@ -44,6 +44,7 @@
         overrides = {
           linux.useMold = true;
           darwin.useLLD = true;
+          useSccache = true;
         };
       };
 

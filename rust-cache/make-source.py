@@ -6,8 +6,14 @@ import sys
 
 import toml
 
-plan = json.load(open(sys.argv[1]))
-root = pathlib.Path(sys.argv[2])
+args = sys.argv[1:]
+preserve_build_scripts = False
+if "--preserve-build-scripts" in args:
+    preserve_build_scripts = True
+    args.remove("--preserve-build-scripts")
+
+plan = json.load(open(args[0]))
+root = pathlib.Path(args[1])
 root.mkdir(parents=True, exist_ok=True)
 
 
@@ -59,15 +65,20 @@ for path, manifest in plan["manifests"].items():
 
     if "package" in manifest:
         package = manifest["package"]
-        if "links" in package:
+        if "links" in package and not preserve_build_scripts:
             raise ValueError(f"local links packages need real build-script metadata and are unsupported: {path}")
-        # The changed manifest build-script path forces Cargo to invalidate all
-        # local stub units when real sources replace them, even at epoch mtimes.
-        package["build"] = ".rdt-cache-dependency/build.rs"
-        marker = str(base / package["build"])
-        if marker in plan["rustFiles"]:
-            raise ValueError(f"source uses reserved dependency marker: {marker}")
-        write(base / package["build"], "fn main() {}\n")
+        if preserve_build_scripts:
+            build_field = package.get("build")
+            if isinstance(build_field, str):
+                write(inside(base, build_field), "fn main() {}\n")
+        else:
+            # The changed manifest build-script path forces Cargo to invalidate all
+            # local stub units when real sources replace them, even at epoch mtimes.
+            package["build"] = ".rdt-cache-dependency/build.rs"
+            marker = str(base / package["build"])
+            if marker in plan["rustFiles"]:
+                raise ValueError(f"source uses reserved dependency marker: {marker}")
+            write(base / package["build"], "fn main() {}\n")
         for kind in ("bin", "example", "test", "bench"):
             for target in manifest.get(kind, []):
                 if "path" in target:

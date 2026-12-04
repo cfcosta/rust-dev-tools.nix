@@ -41,7 +41,30 @@ let
     path:
     lib.hasSuffix "/.cargo/config" ("/" + path) || lib.hasSuffix "/.cargo/config.toml" ("/" + path)
   ) files;
-  rustFiles = builtins.filter (lib.hasSuffix ".rs") files;
+  manifestPrefixes = map (
+    path:
+    let
+      dir = builtins.dirOf path;
+    in
+    if dir == "." then "" else "${dir}/"
+  ) manifests;
+  isCargoTargetRoot =
+    rel:
+    rel == "build.rs"
+    || rel == "src/lib.rs"
+    || rel == "src/main.rs"
+    || builtins.match "(src/bin|tests|examples|benches)/[^/]+(\\.rs|/main\\.rs)" rel != null;
+  # Only .rs files that participate in Cargo's automatic target discovery enter
+  # the dependency plan. Ordinary submodule files (e.g. src/foo.rs) never affect
+  # Cargo's target graph, so adding or splitting modules does not bust caches.
+  # Explicit `path = "..."` targets are reconstructed from manifests in make-source.py.
+  rustFiles = builtins.filter (
+    path:
+    lib.hasSuffix ".rs" path
+    && builtins.any (
+      prefix: lib.hasPrefix prefix path && isCargoTargetRoot (lib.removePrefix prefix path)
+    ) manifestPrefixes
+  ) files;
   manifestData = builtins.listToAttrs (
     map (path: {
       name = path;

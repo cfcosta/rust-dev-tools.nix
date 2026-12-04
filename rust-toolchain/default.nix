@@ -367,9 +367,31 @@ let
           };
         });
 
-      # Compiler-only toolchain: required components plus any explicitly
-      # requested components/targets, without implicit development tools.
-      buildComponents = unique (required ++ wanted.components);
+      # Development/IDE tools that never participate in compiling crates.
+      # Stripping them from `buildToolchain` keeps build closures small (~1 GiB
+      # lighter) and lets projects that list different IDE components in
+      # rust-toolchain.toml share identical compiler store paths.
+      devOnlyComponents = [
+        "clippy"
+        "clippy-preview"
+        "rustfmt"
+        "rustfmt-preview"
+        "rust-analyzer"
+        "rust-analyzer-preview"
+        "rust-src"
+        "rust-docs"
+        "miri"
+        "miri-preview"
+        "rls"
+        "rls-preview"
+        "llvm-tools"
+        "llvm-tools-preview"
+      ];
+      isDevOnly = c: builtins.elem c devOnlyComponents || builtins.elem (name c) devOnlyComponents;
+
+      # Compiler-only toolchain: required components plus any non-dev
+      # requested components/targets.
+      buildComponents = unique (required ++ filter (c: !(isDevOnly c)) wanted.components);
       buildToolchain = mkToolchain {
         components = buildComponents;
         targets = extraTargets;

@@ -28,6 +28,30 @@ let
       cp "$cargoBuildLog" "$out/share/cargo-build.json"
     '';
   };
+  # Different linker and IDE-component setups must still share compiled rlibs.
+  rdtNoMold = self.setup pkgs {
+    name = "rdt-units-nomold";
+    overrides.linux.useMold = false;
+  };
+  rdtWithIdeComponents = self.setup pkgs {
+    name = "rdt-units-ide";
+    rust = self.version.stable // {
+      profile = "minimal";
+      components = [
+        "clippy"
+        "llvm-tools-preview"
+        "rust-analyzer"
+        "rust-src"
+        "rustfmt"
+      ];
+    };
+  };
+  baseNoMold = rdtNoMold.buildRustPackage {
+    src = ../runtime-closure/fixture;
+  };
+  baseIde = rdtWithIdeComponents.buildRustPackage {
+    src = ../runtime-closure/fixture;
+  };
   # The consumer's plan read as the base's: made from other manifests.
   stale = rdt.buildRustPackage {
     src = ../dependency-layers/consumer;
@@ -35,6 +59,8 @@ let
   };
   units = package: map (unit: unit.drvPath) package.cargoArtifacts.passthru.layers;
   smallvec = package: lib.filter (path: lib.hasInfix "rust-unit-smallvec-" path) (units package);
+  smallvecCrate =
+    package: lib.filter (path: lib.hasInfix "rust-crate-smallvec-" path) (units package);
 in
 assert lib.assertMsg (base.passthru.unitPlan.units == 1) "the base plans smallvec";
 assert lib.assertMsg (consumer.passthru.unitPlan.units == 2) "the consumer plans smallvec and itoa";
@@ -49,8 +75,14 @@ assert lib.assertMsg (
   consumerAuto.passthru.unitPlan.units == 2
 ) "auto unitPlan plans smallvec and itoa without a json file";
 assert lib.assertMsg (
-  smallvec baseAuto == smallvec consumerAuto && smallvec baseAuto == smallvec base
-) "auto unitPlan shares the exact same smallvec derivation as a committed plan";
+  smallvecCrate baseAuto == smallvecCrate consumerAuto && smallvecCrate baseAuto != [ ]
+) "auto unitPlan shares the exact same direct-rustc smallvec derivation across packages";
+assert lib.assertMsg (
+  smallvecCrate baseAuto == smallvecCrate baseNoMold
+) "linker choice (useMold true vs false) must not bust shared rlib derivations";
+assert lib.assertMsg (
+  smallvecCrate baseAuto == smallvecCrate baseIde
+) "IDE components in rust-toolchain.toml must not bust shared rlib derivations";
 {
   testUnitPlan = pkgs.runCommand "test-unit-plan" { nativeBuildInputs = [ pkgs.zstd ]; } ''
     test "$(${consumer}/bin/rdt-layer-consumer)" = 4
@@ -68,13 +100,10 @@ assert lib.assertMsg (
     touch "$out"
   '';
 
-  testAutoUnitPlan = pkgs.runCommand "test-auto-unit-plan" { nativeBuildInputs = [ pkgs.zstd ]; } ''
+  testAutoUnitPlan = pkgs.runCommand "test-auto-unit-plan" { } ''
     test "$(${consumerAuto}/bin/rdt-layer-consumer)" = 4
-    zstd -dc ${consumerAuto.cargoArtifacts}/target.tar.zst | tar -t > stored
-    if grep -E '/build/(smallvec|itoa)/' stored; then
-      echo "an auto-planned crate was compiled again" >&2
-      exit 1
-    fi
+    # Direct-rustc builds need no target.tar.zst archive.
+    test ! -e ${consumerAuto.cargoArtifacts}/target.tar.zst
     ${pkgs.jq}/bin/jq -e -s '
       [.[] | select(.reason == "compiler-artifact" and (.package_id | test("smallvec|itoa")))]
       | length == 2 and all(.fresh)

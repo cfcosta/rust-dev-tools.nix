@@ -24,6 +24,7 @@ let
     pname = "rdt-workspace";
     version = "0.1.0";
     buildType = "fast";
+    unitPlan = null;
     nativeBuildInputs = [ pkgs.jq ];
     env = {
       CARGO_TARGET_DIR = "target-from-package";

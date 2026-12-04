@@ -366,7 +366,7 @@ let
           # bookkeeping belong to no unit.
           (cd "$CARGO_TARGET_DIR" && find . ! -type d -newer "$NIX_BUILD_TOP/layers-unpacked" \
             ! -path '*/build/rdt-unit/*' ! -name '*rdt_unit*' ! -name '*rdt-unit*' \
-            ! -name .cargo-lock ! -name .rustc_info.json ! -name CACHEDIR.TAG -print0) |
+            ! -name .cargo-lock ! -name .cargo-artifact-lock ! -name .rustc_info.json ! -name CACHEDIR.TAG -print0) |
             LC_ALL=C sort -z |
             tar --mtime=@1 --mode=u+w --owner=0 --group=0 --numeric-owner \
               -C "$CARGO_TARGET_DIR" --null -T - -cf - | zstd -1 -T1 -o "$out/target.tar.zst"

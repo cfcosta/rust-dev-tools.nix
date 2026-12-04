@@ -43,12 +43,22 @@ let
     "aarch64-linux" = systemFlags."x86_64-linux";
   };
 
+  useSccache = options.overrides.useSccache or true;
+  linkFlags = concatStringsSep " " systemFlags.${pkgs.stdenv.hostPlatform.system};
+  compileFlags = concatStringsSep " " flagsFromCargoConfig;
+
   env = {
     RUSTFLAGS = concatStringsSep " " (
       (systemFlags.${pkgs.stdenv.hostPlatform.system}) ++ flagsFromCargoConfig
     );
     LD_LIBRARY_PATH = makeLibraryPath (options.dependencies ++ [ pkgs.stdenv.cc.cc.lib ]);
   };
+
+  devEnv =
+    env
+    // pkgs.lib.optionalAttrs useSccache {
+      RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
+    };
 
   # System-specific dependencies. Nixpkgs' Darwin stdenv carries the
   # Apple SDK and its frameworks.
@@ -67,6 +77,7 @@ let
     defaults = {
       name = options.name;
       env = env // options.env;
+      inherit compileFlags linkFlags;
       buildInputs = options.dependencies;
       nativeBuildInputs = [
         pkgs.pkg-config
@@ -111,6 +122,7 @@ let
           export CARGO=${escapeShellArg "${rust}/bin/cargo"}
           export RUSTC=${escapeShellArg "${rust}/bin/rustc"}
           export RUSTFLAGS=${escapeShellArg env.RUSTFLAGS}
+          ${pkgs.lib.optionalString useSccache ''export RUSTC_WRAPPER="''${RUSTC_WRAPPER:-${pkgs.sccache}/bin/sccache}"''}
           exec ${cmd} "$@"
         '';
         watchScript = ''
@@ -187,6 +199,7 @@ let
     pkgs.pkg-config
     pkgs.cargo-watch
   ]
+  ++ optionals useSccache [ pkgs.sccache ]
   ++ systemSpecificDependencies.${pkgs.stdenv.hostPlatform.system}
   ++ options.dependencies;
 
@@ -199,5 +212,5 @@ in
     buildRustPackage
     rust
     ;
-  devShell = pkgs.mkShell (utils.deepMerge env { buildInputs = shellInputs; });
+  devShell = pkgs.mkShell (utils.deepMerge devEnv { buildInputs = shellInputs; });
 }

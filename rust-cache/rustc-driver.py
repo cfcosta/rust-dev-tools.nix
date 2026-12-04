@@ -1,0 +1,625 @@
+"""Direct rustc and build.rs execution driver for Nix per-crate derivations.
+
+Subcommands:
+  run-build-script  Execute a compiled build.rs binary, capture OUT_DIR and
+                    parse all cargo:/cargo:: directives into build-meta.json.
+  compile           Compile a single Rust unit (rmeta, pipelined rlib with
+                    ar metadata splice, single-pass rlib/proc-macro/cdylib,
+                    bin, or test executable) directly with rustc.
+"""
+
+import argparse
+import glob
+import json
+import os
+import pathlib
+import shlex
+import shutil
+import subprocess
+import sys
+
+
+def rustc_cfg_env(rustc, target, is_host):
+    cmd = [rustc, "--print=cfg"]
+    if not is_host and target:
+        cmd += ["--target", target]
+    out = subprocess.check_output(cmd, text=True)
+    vals = {}
+    for raw in out.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            v = v.strip().strip('"')
+            vals.setdefault(k, []).append(v)
+        else:
+            vals.setdefault(line, [])
+    env = {}
+    for k, items in vals.items():
+        env_key = "CARGO_CFG_" + k.upper().replace("-", "_")
+        env[env_key] = ",".join(items)
+    return env
+
+
+def rustc_host_triple(rustc):
+    out = subprocess.check_output([rustc, "-vV"], text=True)
+    for line in out.splitlines():
+        if line.startswith("host: "):
+            return line.split("host: ", 1)[1].strip()
+    raise RuntimeError("could not determine rustc host triple")
+
+
+def common_cargo_env(unit, rustc, cargo, rustdoc, manifest_dir):
+    meta = unit["pkg_meta"]
+    env = {
+        "CARGO": cargo,
+        "RUSTC": rustc,
+        "RUSTDOC": rustdoc,
+        "CARGO_CRATE_NAME": unit["crate_name"],
+        "CARGO_MANIFEST_DIR": str(manifest_dir),
+        "CARGO_MANIFEST_PATH": str(pathlib.Path(manifest_dir) / "Cargo.toml"),
+        "CARGO_PKG_NAME": unit["pkg_name"],
+        "CARGO_PKG_VERSION": unit["pkg_version"],
+        "CARGO_PKG_VERSION_MAJOR": meta["version_major"],
+        "CARGO_PKG_VERSION_MINOR": meta["version_minor"],
+        "CARGO_PKG_VERSION_PATCH": meta["version_patch"],
+        "CARGO_PKG_VERSION_PRE": meta["version_pre"],
+        "CARGO_PKG_AUTHORS": meta["authors"],
+        "CARGO_PKG_DESCRIPTION": meta["description"],
+        "CARGO_PKG_HOMEPAGE": meta["homepage"],
+        "CARGO_PKG_REPOSITORY": meta["repository"],
+        "CARGO_PKG_LICENSE": meta["license"],
+        "CARGO_PKG_LICENSE_FILE": meta["license_file"],
+        "CARGO_PKG_README": meta["readme"],
+        "CARGO_PKG_RUST_VERSION": meta["rust_version"],
+    }
+    if meta.get("links"):
+        env["CARGO_MANIFEST_LINKS"] = meta["links"]
+    if unit.get("is_bin"):
+        env["CARGO_BIN_NAME"] = unit["target_name"]
+    return env
+
+
+def parse_build_script_stdout(stdout_text, tmp_out_dir, final_out_dir, links):
+    result = {
+        "cfgs": [],
+        "check_cfgs": [],
+        "link_libs": [],
+        "link_search": [],
+        "rustc_env": {},
+        "link_args": [],
+        "link_arg_bins": [],
+        "link_arg_bin": {},
+        "link_arg_tests": [],
+        "link_arg_cdylib": [],
+        "metadata": {},
+    }
+
+    def rewrite(val):
+        if tmp_out_dir and tmp_out_dir in val:
+            return val.replace(tmp_out_dir, final_out_dir)
+        return val
+
+    for raw in stdout_text.splitlines():
+        line = raw.strip()
+        if line.startswith("cargo::"):
+            body = line[len("cargo::") :]
+            is_new_syntax = True
+        elif line.startswith("cargo:"):
+            body = line[len("cargo:") :]
+            is_new_syntax = False
+        else:
+            continue
+
+        if "=" not in body:
+            continue
+        key, val = body.split("=", 1)
+        val = rewrite(val)
+
+        if key == "rustc-cfg":
+            result["cfgs"].append(val)
+        elif key == "rustc-check-cfg":
+            result["check_cfgs"].append(val)
+        elif key == "rustc-link-lib":
+            result["link_libs"].append(val)
+        elif key == "rustc-link-search":
+            result["link_search"].append(val)
+        elif key == "rustc-flags":
+            tokens = shlex.split(val)
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok in ("-l", "-L") and i + 1 < len(tokens):
+                    arg = rewrite(tokens[i + 1])
+                    if tok == "-l":
+                        result["link_libs"].append(arg)
+                    else:
+                        result["link_search"].append(arg)
+                    i += 2
+                elif tok.startswith("-l") and len(tok) > 2:
+                    result["link_libs"].append(rewrite(tok[2:]))
+                    i += 1
+                elif tok.startswith("-L") and len(tok) > 2:
+                    result["link_search"].append(rewrite(tok[2:]))
+                    i += 1
+                else:
+                    i += 1
+        elif key == "rustc-env":
+            if "=" in val:
+                ek, ev = val.split("=", 1)
+                result["rustc_env"][ek] = ev
+        elif key == "rustc-link-arg":
+            result["link_args"].append(val)
+        elif key == "rustc-link-arg-bins":
+            result["link_arg_bins"].append(val)
+        elif key == "rustc-link-arg-bin":
+            if "=" in val:
+                bn, arg = val.split("=", 1)
+                result["link_arg_bin"].setdefault(bn, []).append(arg)
+        elif key == "rustc-link-arg-tests":
+            result["link_arg_tests"].append(val)
+        elif key in ("rustc-link-arg-cdylib", "rustc-cdylib-link-arg"):
+            result["link_arg_cdylib"].append(val)
+        elif key == "error" and is_new_syntax:
+            sys.stderr.write(f"build script error: {val}\n")
+            sys.exit(1)
+        elif key in ("rerun-if-changed", "rerun-if-env-changed", "warning"):
+            continue
+        elif key == "metadata" and is_new_syntax:
+            if "=" in val:
+                mk, mv = val.split("=", 1)
+                result["metadata"][mk] = mv
+        elif not is_new_syntax and links:
+            result["metadata"][key] = val
+
+    return result
+
+
+def cmd_run_build_script(args):
+    unit = json.load(open(args.unit_json))
+    out_dir = pathlib.Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final_build_out = out_dir / "build-out"
+    final_build_out.mkdir(parents=True, exist_ok=True)
+
+    # Run build script with a writable temporary OUT_DIR, then copy into $out/build-out
+    # so the build script can freely create/modify files without store-path issues.
+    work_out = pathlib.Path(os.environ.get("NIX_BUILD_TOP", "/tmp")) / "rdt-build-out"
+    if work_out.exists():
+        shutil.rmtree(work_out)
+    work_out.mkdir(parents=True, exist_ok=True)
+
+    manifest_dir = pathlib.Path(args.manifest_dir).resolve()
+    host_triple = rustc_host_triple(args.rustc)
+    target_triple = host_triple if unit["host"] else args.target
+
+    env = os.environ.copy()
+    env.update(common_cargo_env(unit, args.rustc, args.cargo, args.rustdoc, manifest_dir))
+    env.update(rustc_cfg_env(args.rustc, target_triple, unit["host"]))
+
+    profile = unit["profile"]
+    env["TARGET"] = target_triple
+    env["HOST"] = host_triple
+    env["OPT_LEVEL"] = profile["opt_level"]
+    env["DEBUG"] = "true" if profile["debuginfo"] != "0" else "false"
+    env["PROFILE"] = "debug" if profile["name"] in ("dev", "test") else "release"
+    env["OUT_DIR"] = str(work_out)
+    env["NUM_JOBS"] = os.environ.get("NIX_BUILD_CORES", "1")
+    env["CARGO_CFG_PANIC"] = profile["panic"]
+    if profile["debug_assertions"]:
+        env["CARGO_CFG_DEBUG_ASSERTIONS"] = ""
+    if args.linker:
+        env["RUSTC_LINKER"] = args.linker
+
+    for feat in unit["features"]:
+        env["CARGO_FEATURE_" + feat.upper().replace("-", "_")] = "1"
+    if unit["features"]:
+        env["CARGO_CFG_FEATURE"] = ",".join(unit["features"])
+
+    rustflags_list = shlex.split(args.rustflags) if args.rustflags else []
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(rustflags_list)
+
+    # Propagate DEP_<LINKS>_<KEY> from direct dependencies' build-script runs
+    for dep_meta_path in args.dep_build_meta:
+        dep_meta = json.load(open(dep_meta_path))
+        dep_links = dep_meta.get("links", "")
+        if not dep_links:
+            continue
+        links_upper = dep_links.upper().replace("-", "_")
+        for mk, mv in dep_meta.get("metadata", {}).items():
+            key_upper = mk.upper().replace("-", "_")
+            env[f"DEP_{links_upper}_{key_upper}"] = mv
+
+    # Find the compiled build-script binary
+    script_meta = json.load(open(args.script_unit_meta))
+    script_bin = script_meta["executable"]
+    if not script_bin or not os.path.exists(script_bin):
+        raise RuntimeError(f"build script executable not found: {script_bin}")
+
+    proc = subprocess.run(
+        [script_bin],
+        cwd=str(manifest_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        sys.exit(proc.returncode)
+
+    # Copy generated files to $out/build-out
+    for entry in os.listdir(work_out):
+        src_p = work_out / entry
+        dst_p = final_build_out / entry
+        if src_p.is_dir():
+            shutil.copytree(src_p, dst_p, symlinks=True)
+        else:
+            shutil.copy2(src_p, dst_p)
+
+    links = unit["pkg_meta"].get("links", "")
+    parsed = parse_build_script_stdout(
+        proc.stdout, str(work_out), str(final_build_out), links
+    )
+    parsed["out_dir"] = str(final_build_out)
+    parsed["links"] = links
+
+    with open(out_dir / "build-meta.json", "w") as f:
+        json.dump(parsed, f, indent=1, sort_keys=True)
+
+
+def collect_transitive_deps(dep_meta_paths):
+    """Collect transitive unit-meta.json entries (directories and native -L paths)."""
+    dep_dirs = []
+    seen_dirs = set()
+    native_search = []
+    seen_search = set()
+
+    for p in dep_meta_paths:
+        meta = json.load(open(p))
+        d = str(pathlib.Path(p).parent)
+        if d not in seen_dirs:
+            seen_dirs.add(d)
+            dep_dirs.append(d)
+        for s in meta.get("native_link_search", []):
+            if s not in seen_search:
+                seen_search.add(s)
+                native_search.append(s)
+    return dep_dirs, native_search
+
+
+def cmd_compile(args):
+    unit = json.load(open(args.unit_json))
+    out_dir = pathlib.Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest_dir = pathlib.Path(args.manifest_dir).resolve()
+    cwd = pathlib.Path(args.cwd).resolve() if args.cwd else manifest_dir
+    src_file = manifest_dir / unit["src_rel"]
+    try:
+        src_arg = os.path.relpath(src_file, cwd)
+    except ValueError:
+        src_arg = str(src_file)
+
+    sysroot = subprocess.check_output([args.rustc, "--print=sysroot"], text=True).strip()
+
+    env = os.environ.copy()
+    env.update(common_cargo_env(unit, args.rustc, args.cargo, args.rustdoc, manifest_dir))
+
+    # Load this crate's build-script-run metadata if present
+    build_meta = None
+    if args.build_meta:
+        build_meta = json.load(open(args.build_meta))
+        env["OUT_DIR"] = build_meta["out_dir"]
+        for ek, ev in build_meta.get("rustc_env", {}).items():
+            env[ek] = ev
+
+    # Set CARGO_BIN_EXE_<name> for integration tests depending on bin targets
+    for bin_spec in args.bin_dep:
+        bname, bmeta_path = bin_spec.split("=", 1)
+        bmeta = json.load(open(bmeta_path))
+        if bmeta.get("executable"):
+            env[f"CARGO_BIN_EXE_{bname}"] = bmeta["executable"]
+
+    # Build rustc command
+    rustc_cmd = [args.rustc]
+    if args.use_rustc_wrapper and env.get("RUSTC_WRAPPER"):
+        rustc_cmd = [env["RUSTC_WRAPPER"], args.rustc]
+
+    rustc_args = [
+        "--crate-name",
+        unit["crate_name"],
+        f"--edition={unit['edition']}",
+        src_arg,
+    ]
+
+    # Crate types / --test mode
+    if unit["is_test"]:
+        rustc_args.append("--test")
+    else:
+        for ct in unit["crate_types"]:
+            rustc_args += ["--crate-type", ct]
+
+    # Pipelining / emit flags
+    phase = args.phase
+    if phase == "rmeta":
+        env["RUSTC_BOOTSTRAP"] = "1"
+        rustc_args += ["-Z", "always-encode-mir=yes", "--emit=metadata"]
+    elif phase == "rlib-pipelined":
+        env["RUSTC_BOOTSTRAP"] = "1"
+        rustc_args += [
+            "-Z",
+            "always-encode-mir=yes",
+            "-Z",
+            "embed-metadata=no",
+            "--emit=link",
+        ]
+    else:
+        # single-pass
+        if unit["is_test"] or unit["is_bin"] or unit["is_build_script"] or unit["is_proc_macro"]:
+            rustc_args.append("--emit=link")
+        elif any(ct in ("lib", "rlib") for ct in unit["crate_types"]):
+            rustc_args.append("--emit=metadata,link")
+        else:
+            rustc_args.append("--emit=link")
+
+    # Profile flags (resolved per-unit by Cargo)
+    profile = unit["profile"]
+    if profile["opt_level"] != "0":
+        rustc_args += ["-C", f"opt-level={profile['opt_level']}"]
+    if profile["codegen_units"] is not None:
+        rustc_args += ["-C", f"codegen-units={profile['codegen_units']}"]
+    if profile["debuginfo"] != "0":
+        rustc_args += ["-C", f"debuginfo={profile['debuginfo']}"]
+    if profile["debug_assertions"]:
+        rustc_args += ["-C", "debug-assertions=on"]
+    if profile["overflow_checks"]:
+        rustc_args += ["-C", "overflow-checks=on"]
+    if profile["panic"] != "unwind":
+        rustc_args += ["-C", f"panic={profile['panic']}"]
+    if profile["strip"] != "none" and not unit["is_proc_macro"] and not unit["is_build_script"]:
+        rustc_args += ["-C", f"strip={profile['strip']}"]
+
+    # LTO / embed-bitcode
+    if profile["lto"] in ("thin", "fat"):
+        rustc_args += ["-C", f"lto={profile['lto']}"]
+    elif profile["embed_bitcode"]:
+        rustc_args += ["-C", "embed-bitcode=yes"]
+    elif not unit["host"] and not unit["is_build_script"] and not unit["is_proc_macro"]:
+        if any(ct in ("lib", "rlib") for ct in unit["crate_types"]) and unit["mode"] == "build":
+            rustc_args += ["-C", "embed-bitcode=no"]
+
+    # Features and check-cfg
+    for feat in unit["features"]:
+        rustc_args += ["--cfg", f'feature="{feat}"']
+    all_feats = unit["pkg_meta"].get("all_features", [])
+    if all_feats:
+        quoted = ", ".join(f'"{f}"' for f in all_feats)
+        rustc_args += ["--check-cfg", f"cfg(feature, values({quoted}))"]
+    else:
+        rustc_args += ["--check-cfg", "cfg(feature, values())"]
+    rustc_args += ["--check-cfg", "cfg(docsrs,test)"]
+
+    # Deterministic SVH metadata & extra-filename
+    svh = unit["svh_seed"]
+    rustc_args += ["-C", f"metadata={svh}"]
+    if not unit["is_bin"] and not unit["is_build_script"]:
+        rustc_args += ["-C", f"extra-filename=-{svh}"]
+
+    rustc_args += ["--out-dir", str(out_dir)]
+
+    # Target triple (omitted for host crates so proc-macros & build scripts compile for host)
+    if not unit["host"] and args.target:
+        rustc_args += ["--target", args.target]
+
+    # Linker (only needed when linking)
+    if unit["needs_rlib_deps"] and args.linker:
+        rustc_args += ["-C", f"linker={args.linker}"]
+
+    # Cap lints for external crates (matches Cargo's --cap-lints allow)
+    if unit["kind"] != "path":
+        rustc_args += ["--cap-lints", "allow"]
+
+    # Path remapping so store source paths & toolchain never enter runtime closures
+    if unit["kind"] == "path":
+        rustc_args += [f"--remap-path-prefix={cwd}=/workspace"]
+    else:
+        rustc_args += [
+            f"--remap-path-prefix={manifest_dir}=/cargo-src/{unit['pkg_name']}-{unit['pkg_version']}"
+        ]
+    rustc_args += [f"--remap-path-prefix={sysroot}=/rust-toolchain"]
+
+    # Proc-macro crates implicitly need `--extern proc_macro`
+    if unit["is_proc_macro"]:
+        rustc_args += ["--extern", "proc_macro"]
+
+    # Direct --extern dependencies
+    use_rlibs = unit["needs_rlib_deps"]
+    for spec in args.direct_extern:
+        # format: extern_name:noprelude(0|1)=/path/to/unit-meta.json
+        lhs, meta_path = spec.split("=", 1)
+        extern_name, noprelude_s = lhs.rsplit(":", 1)
+        noprelude = noprelude_s == "1"
+        dep_meta = json.load(open(meta_path))
+        if dep_meta.get("proc_macro_path"):
+            artifact_path = dep_meta["proc_macro_path"]
+        elif use_rlibs and dep_meta.get("rlib_path"):
+            artifact_path = dep_meta["rlib_path"]
+        elif dep_meta.get("rmeta_path"):
+            artifact_path = dep_meta["rmeta_path"]
+        elif dep_meta.get("rlib_path"):
+            artifact_path = dep_meta["rlib_path"]
+        else:
+            raise RuntimeError(
+                f"no linkable artifact in {meta_path} for extern {extern_name}"
+            )
+        prefix = "noprelude:" if noprelude else ""
+        rustc_args += ["--extern", f"{prefix}{extern_name}={artifact_path}"]
+
+    # Transitive -L dependency= search dirs & native -L link search paths
+    dep_dirs, native_search = collect_transitive_deps(args.transitive_meta)
+    for d in dep_dirs:
+        rustc_args += ["-L", f"dependency={d}"]
+
+    # Apply this crate's own build.rs outputs
+    own_native_search = list(native_search)
+    if build_meta:
+        for cfg in build_meta.get("cfgs", []):
+            rustc_args += ["--cfg", cfg]
+        for ccfg in build_meta.get("check_cfgs", []):
+            rustc_args += ["--check-cfg", ccfg]
+        for ls in build_meta.get("link_search", []):
+            rustc_args += ["-L", ls]
+            if ls not in own_native_search:
+                own_native_search.append(ls)
+        for ll in build_meta.get("link_libs", []):
+            rustc_args += ["-l", ll]
+        if unit["needs_rlib_deps"]:
+            for la in build_meta.get("link_args", []):
+                rustc_args += ["-C", f"link-arg={la}"]
+            if unit["is_bin"]:
+                for la in build_meta.get("link_arg_bins", []):
+                    rustc_args += ["-C", f"link-arg={la}"]
+                for la in build_meta.get("link_arg_bin", {}).get(unit["target_name"], []):
+                    rustc_args += ["-C", f"link-arg={la}"]
+            if unit["is_test"]:
+                for la in build_meta.get("link_arg_tests", []):
+                    rustc_args += ["-C", f"link-arg={la}"]
+            if "cdylib" in unit["crate_types"]:
+                for la in build_meta.get("link_arg_cdylib", []):
+                    rustc_args += ["-C", f"link-arg={la}"]
+
+    # When linking a final target (bin/test/cdylib/proc-macro/build-script),
+    # pass transitive native -L search paths so the linker finds all -l libs.
+    if unit["needs_rlib_deps"]:
+        for ls in native_search:
+            rustc_args += ["-L", ls]
+
+    # User RUSTFLAGS (compile flags for all target crates; link flags only when linking)
+    if not unit["host"] and args.rustflags:
+        rustc_args += shlex.split(args.rustflags)
+    if not unit["host"] and unit["needs_rlib_deps"] and args.link_rustflags:
+        rustc_args += shlex.split(args.link_rustflags)
+
+    # Write @argsfile to avoid OS ARG_MAX limits on large dependency graphs
+    argsfile = pathlib.Path(os.environ.get("NIX_BUILD_TOP", "/tmp")) / "rustc.args"
+    with open(argsfile, "w") as f:
+        for a in rustc_args:
+            f.write(a + "\n")
+
+    proc = subprocess.run(rustc_cmd + [f"@{argsfile}"], cwd=str(cwd), env=env)
+    if proc.returncode != 0:
+        sys.exit(proc.returncode)
+
+    # If pipelined rlib, splice the exact lib.rmeta from the rmeta derivation into the rlib archive
+    if phase == "rlib-pipelined":
+        if not args.rmeta_file:
+            raise RuntimeError("--rmeta-file is required for --phase rlib-pipelined")
+        rlib_candidates = sorted(out_dir.glob("*.rlib"))
+        if len(rlib_candidates) != 1:
+            raise RuntimeError(f"expected 1 .rlib in {out_dir}, found {rlib_candidates}")
+        rlib_path = rlib_candidates[0]
+        tmp_meta_dir = pathlib.Path(os.environ.get("NIX_BUILD_TOP", "/tmp")) / "rmeta-splice"
+        tmp_meta_dir.mkdir(parents=True, exist_ok=True)
+        lib_rmeta = tmp_meta_dir / "lib.rmeta"
+        shutil.copy2(args.rmeta_file, lib_rmeta)
+        subprocess.run([args.ar, "r", str(rlib_path), str(lib_rmeta)], check=True)
+
+    # Discover emitted artifacts in $out
+    rmeta_path = None
+    rlib_path = None
+    proc_macro_path = None
+    executable = None
+    artifacts = []
+
+    for entry in sorted(out_dir.iterdir()):
+        if entry.name == "unit-meta.json":
+            continue
+        p = str(entry)
+        artifacts.append(p)
+        if entry.suffix == ".rmeta":
+            rmeta_path = p
+        elif entry.suffix == ".rlib":
+            rlib_path = p
+        elif unit["is_proc_macro"] and entry.suffix in (".so", ".dylib", ".dll"):
+            proc_macro_path = p
+        elif (unit["is_bin"] or unit["is_build_script"] or unit["is_test"]) and os.access(
+            p, os.X_OK
+        ) and entry.is_file():
+            executable = p
+
+    # If pipelined rlib, also record the paired rmeta_path for convenience
+    if phase == "rlib-pipelined" and args.rmeta_file:
+        rmeta_path = args.rmeta_file
+
+    unit_meta = {
+        "id": unit["id"],
+        "pkg_id": unit["pkg_id"],
+        "pkg_name": unit["pkg_name"],
+        "pkg_version": unit["pkg_version"],
+        "target_name": unit["target_name"],
+        "crate_name": unit["crate_name"],
+        "crate_types": unit["crate_types"],
+        "target_kind": unit["target_kind"],
+        "svh_seed": svh,
+        "phase": phase,
+        "rmeta_path": rmeta_path,
+        "rlib_path": rlib_path,
+        "proc_macro_path": proc_macro_path,
+        "executable": executable,
+        "artifacts": artifacts,
+        "native_link_search": own_native_search,
+    }
+    with open(out_dir / "unit-meta.json", "w") as f:
+        json.dump(unit_meta, f, indent=1, sort_keys=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_bs = sub.add_parser("run-build-script")
+    p_bs.add_argument("--unit-json", required=True)
+    p_bs.add_argument("--script-unit-meta", required=True)
+    p_bs.add_argument("--manifest-dir", required=True)
+    p_bs.add_argument("--rustc", required=True)
+    p_bs.add_argument("--cargo", required=True)
+    p_bs.add_argument("--rustdoc", required=True)
+    p_bs.add_argument("--target", required=True)
+    p_bs.add_argument("--linker", default="")
+    p_bs.add_argument("--rustflags", default="")
+    p_bs.add_argument("--dep-build-meta", action="append", default=[])
+    p_bs.add_argument("--out", required=True)
+
+    p_c = sub.add_parser("compile")
+    p_c.add_argument("--unit-json", required=True)
+    p_c.add_argument("--manifest-dir", required=True)
+    p_c.add_argument("--cwd", default="")
+    p_c.add_argument("--rustc", required=True)
+    p_c.add_argument("--cargo", required=True)
+    p_c.add_argument("--rustdoc", required=True)
+    p_c.add_argument("--ar", default="ar")
+    p_c.add_argument("--target", required=True)
+    p_c.add_argument("--linker", default="")
+    p_c.add_argument("--rustflags", default="")
+    p_c.add_argument("--link-rustflags", default="")
+    p_c.add_argument("--phase", choices=["rmeta", "rlib-pipelined", "single"], required=True)
+    p_c.add_argument("--rmeta-file", default="")
+    p_c.add_argument("--build-meta", default="")
+    p_c.add_argument("--direct-extern", action="append", default=[])
+    p_c.add_argument("--transitive-meta", action="append", default=[])
+    p_c.add_argument("--bin-dep", action="append", default=[])
+    p_c.add_argument("--use-rustc-wrapper", action="store_true")
+    p_c.add_argument("--out", required=True)
+
+    args = parser.parse_args()
+    if args.cmd == "run-build-script":
+        cmd_run_build_script(args)
+    elif args.cmd == "compile":
+        cmd_compile(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -163,7 +163,14 @@ See [the local caching decision](docs/decisions/local-cache.md) for the implemen
 
 ## Share compiled crates between builds
 
-By default (`unitPlan = "auto"`), each registry crate a build compiles comes from a derivation of its own. Builds that compile a crate the same way, in one project or in several, then share that derivation, and a lockfile change rebuilds only the crates it changes. Cargo's unit graph is computed offline from the package's manifests and `Cargo.lock` during evaluation (via IFD) and cached across `.rs` edits — no checked-in JSON file is needed and the plan never goes stale. Pass `unitPlan = null` to build all dependencies in one derivation without IFD.
+By default (`unitPlan = "auto"`), `rdt.buildRustPackage` resolves Cargo's exact dependency graph offline (`cargo metadata` + `cargo --unit-graph`) and compiles **every crate directly with `rustc`** in its own Nix derivation — covering registry crates, git dependencies, build scripts, proc-macros, and individual workspace member crates, with zero `.tar.zst` archive packing/unpacking and zero Cargo fingerprint mismatches.
+
+Each crate derivation's hash depends strictly on its own source, its direct `--extern` inputs, and Cargo's resolved per-unit profile and features:
+- **Cross-project sharing**: Host proc-macros and build-script dependencies share across projects even when workspace `[profile.release]` differs; target crates share whenever version, resolved features, and per-unit profile match. Linker flags (`mold`/`lld`) apply only to final link steps so linker choices never invalidate `.rlib` caches, and `buildToolchain` strips IDE-only components (`clippy`, `rust-analyzer`, `rust-src`, `rustfmt`, `llvm-tools`).
+- **Per-workspace-crate caching**: Each workspace member compiles in its own derivation scoped to its own `.rs` files (plus shared workspace assets and sibling target stubs for workspace-aware proc-macros like `sqlx::query!`), so editing one crate or adding submodule `.rs` files never rebuilds sibling workspace crates or external dependencies.
+- **Dev-shell caching**: `devShell` and generated commands enable `sccache` (`RUSTC_WRAPPER`) by default (`overrides.useSccache = true`) to share interactive `cargo` compilations across local workspaces and repositories.
+
+Pass `unitPlan = null` to fall back to the legacy two-stage Cargo builder without IFD, or pass a committed `rust-units.json` from `nix run github:cfcosta/rust-dev-tools.nix#plan`.
 
 For strict no-IFD evaluators (such as Hydra or cross-system evaluation), write a committed `rust-units.json` from the project's directory, pass `unitPlan = ./rust-units.json;`, and re-run it after changing dependencies, features, or the Cargo profile:
 
