@@ -167,10 +167,50 @@ let
   memberDirs = builtins.attrNames (graph.workspace_members or { });
   canFilterSrc = !(lib.isDerivation src);
 
+  ignoredWorkspaceDirs = [
+    ".git"
+    ".jj"
+    ".github"
+    ".claude"
+    ".direnv"
+    "node_modules"
+    "target"
+    "result"
+  ];
+  ignoredWorkspaceFiles = [
+    "flake.nix"
+    "flake.lock"
+    "default.nix"
+    "shell.nix"
+    ".envrc"
+  ];
+
+  cleanPackageSrc =
+    if !canFilterSrc then
+      src
+    else
+      lib.cleanSourceWith {
+        inherit src;
+        name = "workspace-src-all";
+        filter =
+          path: type:
+          let
+            base = builtins.baseNameOf path;
+          in
+          if type == "directory" && builtins.elem base ignoredWorkspaceDirs then
+            false
+          else if type == "regular" && builtins.elem base ignoredWorkspaceFiles then
+            false
+          else
+            true;
+      };
+
   workspaceSrcFor =
     relDir:
-    if !canFilterSrc || builtins.length memberDirs <= 1 then
+    if !canFilterSrc then
       src
+    else if builtins.length memberDirs <= 1 then
+      cleanPackageSrc
     else
       let
         otherDirs = builtins.filter (d: d != relDir && d != "") memberDirs;
@@ -187,17 +227,9 @@ let
             rel = lib.removePrefix (srcRoot + "/") (toString path);
             base = builtins.baseNameOf path;
           in
-          if
-            type == "directory"
-            && builtins.elem base [
-              ".git"
-              ".jj"
-              ".direnv"
-              "node_modules"
-              "target"
-              "result"
-            ]
-          then
+          if type == "directory" && builtins.elem base ignoredWorkspaceDirs then
+            false
+          else if type == "regular" && builtins.elem base ignoredWorkspaceFiles then
             false
           else if type == "regular" && lib.hasSuffix ".rs" rel then
             !(builtins.any (other: lib.hasPrefix "${other}/" rel) otherDirs)
@@ -309,7 +341,12 @@ let
       CARGO_BIN_NAME = u.target_name;
     };
 
-  # Memoized transitive crate sets (keyed by unit index string -> drv).
+  # Canonical, workspace-independent key so `builtins.attrValues` orders
+  # `-L dependency=...` and `link-search.args` identically across projects
+  # regardless of local unit indices.
+  unitCacheKey = u: "${u.pkg_name}-${u.pkg_version}-${u.svh_seed}";
+
+  # Memoized transitive crate sets (keyed by canonical unitCacheKey -> drv).
   # Do not walk past proc-macro .so boundaries: a proc-macro is already linked
   # for the host and its host deps must not enter target `-L dependency=`.
   transSets = builtins.listToAttrs (
@@ -320,9 +357,12 @@ let
         if d.is_build_script_run || d.is_bin_dep then
           acc
         else
+          let
+            depUnit = builtins.elemAt units d.index;
+          in
           acc
           // {
-            "${toString d.index}" = crateDrvs.${toString d.index};
+            ${unitCacheKey depUnit} = crateDrvs.${toString d.index};
           }
           // lib.optionalAttrs (!d.is_proc_macro) transSets.${toString d.index}
       ) { } u.deps;
@@ -353,18 +393,21 @@ let
     ) units
   );
 
-  # Memoized transitive build-script-run derivations per unit (keyed by unit
-  # index string -> buildRunDrv) so linking crates and doctests collect
-  # `link-search.args` directly from the handful of `-sys` build runs.
+  # Memoized transitive build-script-run derivations per unit (keyed by
+  # canonical unitCacheKey -> buildRunDrv) so linking crates and doctests
+  # collect `link-search.args` in a deterministic, project-independent order.
   transBuildRunSets = builtins.listToAttrs (
     lib.imap0 (i: u: {
       name = toString i;
       value = lib.foldl' (
         acc: d:
         if d.is_build_script_run then
+          let
+            depUnit = builtins.elemAt units d.index;
+          in
           acc
           // {
-            "${toString d.index}" = buildRunDrvs.${toString d.index};
+            ${unitCacheKey depUnit} = buildRunDrvs.${toString d.index};
           }
         else if d.is_proc_macro || d.is_bin_dep then
           acc
@@ -1074,6 +1117,7 @@ let
 in
 {
   inherit
+    cleanPackageSrc
     crateDrvs
     buildRunDrvs
     ;

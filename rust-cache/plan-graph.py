@@ -246,7 +246,14 @@ def build_plan(metadata, workspace_root, build_graph, test_graph):
                         "is_proc_macro": dep_unit["is_proc_macro"],
                     }
                 )
-            deps.sort(key=lambda d: (d["extern_name"], d["index"]))
+            deps.sort(
+                key=lambda d: (
+                    d["extern_name"],
+                    units_out[d["index"]]["svh_seed"],
+                    d["is_build_script_run"],
+                    d["is_build_script_bin"],
+                )
+            )
 
             # Canonical identity for deduplication and deterministic SVH seed.
             # Excludes workspace-global paths for registry/git crates so builds
@@ -266,6 +273,7 @@ def build_plan(metadata, workspace_root, build_graph, test_graph):
                 profile["strip"],
                 profile["lto"],
                 profile["embed_bitcode"],
+                profile["linker_plugin_lto"],
             )
             canonical_key = (
                 kind,
