@@ -235,18 +235,21 @@ let
       target_name = entry.unit.target_name;
       crate_name = entry.unit.crate_name;
       crate_types = entry.unit.crate_types;
+      is_bin = entry.unit.is_bin;
       is_workspace_member = entry.unit.is_workspace_member;
       fresh = entry.unit.kind != "path";
-      meta_path = if entry.unit.is_workspace_member then "${entry.drv}/unit-meta.json" else null;
+      drv_dir = if entry.unit.is_workspace_member then "${entry.drv}" else null;
     }) directBuilt.allBuildUnits
   );
   installRootsJson = builtins.toJSON (
     map (entry: {
       target_name = entry.unit.target_name;
+      crate_name = entry.unit.crate_name;
       crate_types = entry.unit.crate_types;
+      svh_seed = entry.unit.svh_seed;
       is_bin = entry.unit.is_bin;
       is_workspace_member = entry.unit.is_workspace_member;
-      meta_path = "${entry.drv}/unit-meta.json";
+      drv_dir = "${entry.drv}";
     }) directBuilt.buildRootDrvs
   );
   checkResultPaths = directBuilt.testRunDrvs ++ directBuilt.doctestRunDrvs;
@@ -318,7 +321,7 @@ pkgs.stdenv.mkDerivation (
       runHook preBuild
       export cargoBuildLog="$NIX_BUILD_TOP/cargo-build.json"
       ${pkgs.python3}/bin/python - "$rdtBuildUnitsPath" "$rdtInstallRootsPath" "$cargoBuildLog" "$NIX_BUILD_TOP/install-artifacts" <<'PY'
-      import json, pathlib, shutil, sys
+      import json, os, pathlib, shutil, sys
 
       build_units = json.load(open(sys.argv[1]))
       install_roots = json.load(open(sys.argv[2]))
@@ -326,12 +329,23 @@ pkgs.stdenv.mkDerivation (
       out_dir = pathlib.Path(sys.argv[4])
       out_dir.mkdir(parents=True, exist_ok=True)
 
+      def list_artifacts(drv_dir):
+          return sorted(str(p) for p in pathlib.Path(drv_dir).iterdir())
+
+      def find_executable(drv_dir, crate_name):
+          candidate = pathlib.Path(drv_dir) / crate_name
+          if candidate.is_file() and os.access(candidate, os.X_OK):
+              return str(candidate)
+          for p in sorted(pathlib.Path(drv_dir).iterdir()):
+              if p.is_file() and os.access(p, os.X_OK):
+                  return str(p)
+          return None
+
       with open(log_path, "w") as log:
           for u in build_units:
-              if u["meta_path"]:
-                  meta = json.load(open(u["meta_path"]))
-                  filenames = meta.get("artifacts", [])
-                  executable = meta.get("executable")
+              if u["drv_dir"]:
+                  filenames = list_artifacts(u["drv_dir"])
+                  executable = find_executable(u["drv_dir"], u["crate_name"]) if u["is_bin"] else None
               else:
                   filenames = []
                   executable = None
@@ -352,15 +366,17 @@ pkgs.stdenv.mkDerivation (
       for r in install_roots:
           if not r["is_workspace_member"]:
               continue
-          meta = json.load(open(r["meta_path"]))
+          artifacts = list_artifacts(r["drv_dir"])
           files = []
-          if r["is_bin"] and meta.get("executable"):
-              files.append(("bin", meta["executable"], r["target_name"]))
+          if r["is_bin"]:
+              exe = find_executable(r["drv_dir"], r["crate_name"])
+              if exe:
+                  files.append(("bin", exe, r["target_name"]))
           if any(k in ("cdylib", "staticlib", "dylib") for k in r["crate_types"]):
-              for f in meta.get("artifacts", []):
+              svh = r.get("svh_seed", "")
+              for f in artifacts:
                   if not f.endswith((".rlib", ".rmeta", ".d")):
                       p = pathlib.Path(f)
-                      svh = meta.get("svh_seed", "")
                       clean_name = p.name.replace(f"-{svh}", "") if svh else p.name
                       files.append(("lib", f, clean_name))
           for subdir, src_file, dst_name in files:
