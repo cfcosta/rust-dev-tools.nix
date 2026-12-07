@@ -38,7 +38,8 @@ let
         }
       else
         let
-          slashParts = builtins.match ".*/([^/?#]+)$" source;
+          baseSource = lib.removeSuffix ".git" (builtins.head (lib.splitString "?" source));
+          slashParts = builtins.match ".*/([^/?#]+)$" baseSource;
         in
         {
           name = if slashParts != null then builtins.elemAt slashParts 0 else rest;
@@ -388,8 +389,8 @@ let
                 profile
                 ;
               pkg_id = pkgId;
-              pkg_name = parsedPkg.name;
-              pkg_version = parsedPkg.version;
+              pkg_name = pkg.name or parsedPkg.name;
+              pkg_version = pkg.version or parsedPkg.version;
               rel_dir = relDir;
               is_workspace_member = workspaceMemberParsed ? ${pKey};
               target_name = targetName;
