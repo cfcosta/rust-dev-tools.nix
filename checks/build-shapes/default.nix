@@ -109,8 +109,26 @@ let
       touch "$out/share/install-checked"
     '';
   };
+  supportCrate = lib.findFirst (
+    u: lib.hasInfix "rust-crate-rdt-shape-support-" u.drvPath && !lib.hasInfix "-test-" u.drvPath
+  ) (throw "missing rdt-shape-support crate") selected.cargoArtifacts.passthru.units;
+  cfgIfCrate = lib.findFirst (
+    u: lib.hasInfix "rust-crate-cfg-if-" u.drvPath
+  ) (throw "missing cfg-if crate") selected.cargoArtifacts.passthru.units;
+  supportClosure = pkgs.closureInfo { rootPaths = [ supportCrate ]; };
 in
 {
+  testCrateDepReferences = pkgs.runCommand "test-crate-dep-references" { } ''
+    test -f ${supportCrate}/nix-support/rdt-deps
+    grep -qx ${lib.escapeShellArg "${cfgIfCrate}"} ${supportClosure}/store-paths || {
+      echo "upstream crate ${cfgIfCrate} missing from ${supportCrate} closure" >&2
+      cat ${supportClosure}/store-paths >&2
+      exit 1
+    }
+    test ! -e ${selected}/nix-support/rdt-deps
+    touch "$out"
+  '';
+
   testPackageSelection = pkgs.runCommand "test-package-selection" { } ''
     test "$(ls ${selected}/bin)" = rdt-workspace-app
     test "$(cat ${selected}/share/fixup)" = fixed

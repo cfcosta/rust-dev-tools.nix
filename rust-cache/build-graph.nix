@@ -272,6 +272,9 @@ let
       CARGO = "${rust}/bin/cargo";
       RUSTC = "${rust}/bin/rustc";
       RUSTDOC = "${rust}/bin/rustdoc";
+      CARGO_INCREMENTAL = "0";
+      ZERO_AR_DATE = "1";
+      TZ = "UTC";
       CARGO_CRATE_NAME = u.crate_name;
       CARGO_PKG_NAME = u.pkg_name;
       CARGO_PKG_VERSION = u.pkg_version;
@@ -697,6 +700,17 @@ let
 
       coneBuildInputs = builtins.attrValues transBuildInputSets.${toString i};
       isCdylib = builtins.elem "cdylib" u.crate_types;
+      # Non-final crate outputs (.rmeta/.rlib/.so) are compiled against the exact
+      # rustc SVHs of their upstream crate dependencies. Recording those direct
+      # dependency store paths in `$out/nix-support/rdt-deps` registers them as
+      # Nix runtime references so GC cannot evict an upstream crate while a
+      # downstream crate survives, and binary caches substitute consistent
+      # closures together. Final binaries/tests/build-scripts omit this file so
+      # their runtime closures stay clean.
+      keepDepRefs = !u.is_bin && !u.is_test && !u.is_build_script;
+      directRefPaths =
+        map (d: "${crateDrvs.${toString d.index}}") directExternDeps
+        ++ lib.optional (ownBuildRunDrv != null) "${ownBuildRunDrv}";
     in
     mkDrv {
       pname = "rust-crate-${u.pkg_name}${suffix}";
@@ -740,6 +754,7 @@ let
         ${lib.optionalString unpackTarball ''
           printf '%s\n' "--remap-path-prefix=$NIX_BUILD_TOP/crate-src=/cargo-src/${u.pkg_name}-${u.pkg_version}" >> "$argsfile"
         ''}
+        printf '%s\n' "--remap-path-prefix=$NIX_BUILD_TOP=/build" >> "$argsfile"
         ${lib.optionalString (ownBuildRunDrv != null) ''
           source "${ownBuildRunDrv}/rustc.env"
           cat "${ownBuildRunDrv}/rustc.args" >> "$argsfile"
@@ -779,6 +794,12 @@ let
               "${rust}/bin/rustc" --out-dir "$out" "@$argsfile"
             ''
         }
+        ${lib.optionalString (keepDepRefs && directRefPaths != [ ]) ''
+          mkdir -p "$out/nix-support"
+          cat <<'EOF' > "$out/nix-support/rdt-deps"
+${lib.concatStringsSep "\n" directRefPaths}
+EOF
+        ''}
       '';
       installPhase = "true";
     };

@@ -300,6 +300,7 @@ let
     installPhase = "true";
     passthru = {
       layers = directBuilt.externalDrvs;
+      units = builtins.attrValues directBuilt.crateDrvs;
     };
   };
 
