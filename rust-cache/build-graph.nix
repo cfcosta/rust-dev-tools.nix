@@ -386,10 +386,11 @@ let
 
   # Purely per-unit source selection so whether a crate unpacks inline never
   # depends on whether another unit in the same workspace uses it differently.
-  # Only `build.rs` runs and crates with their own `build.rs` get a persistent
-  # unpacked `/nix/store` directory so `CARGO_MANIFEST_DIR` / `DEP_*_INCLUDE`
-  # paths remain valid across sandboxes; pure registry crates (both target and
-  # host) unpack their tarball inline.
+  # Build-time units (`host`, `build.rs` runs, and crates with their own
+  # `build.rs`) get a persistent unpacked `/nix/store` directory so
+  # `env!("CARGO_MANIFEST_DIR")` (e.g. `*-src` build-dep crates like
+  # `luau0-src` or `DEP_*_INCLUDE` paths) remains valid across sandboxes; pure
+  # target registry crates unpack their tarball inline.
   srcForUnit =
     u:
     let
@@ -403,7 +404,7 @@ let
         isTarball = false;
         path = unpackedGitByKey.${k};
       }
-    else if u.is_run_custom_build || hasOwnBuildRun then
+    else if u.host || u.is_run_custom_build || hasOwnBuildRun then
       {
         isTarball = false;
         path = unpackedRegistryByKey.${k};
