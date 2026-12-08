@@ -115,9 +115,10 @@ let
   parsedRustflags = splitShellWords rustflags;
   parsedLinkRustflags = splitShellWords linkRustflags;
 
-  # Per-workspace-member filtered source: includes all non-.rs workspace assets
-  # (.sqlx/, migrations/, Cargo.toml, json/sql files) plus ONLY this member's
-  # own .rs files, so editing one member never invalidates sibling members.
+  # Per-workspace-member filtered source: includes workspace-root non-member
+  # assets (.sqlx/, Cargo.toml, docs/) plus ONLY this member's own directory,
+  # excluding sibling workspace members (both .rs and non-.rs files) so editing
+  # one member's code or assets never invalidates sibling members.
   memberDirs = builtins.attrNames (graph.workspace_members or { });
   canFilterSrc = !(lib.isDerivation src);
 
@@ -185,8 +186,17 @@ let
             false
           else if type == "regular" && builtins.elem base ignoredWorkspaceFiles then
             false
-          else if type == "regular" && lib.hasSuffix ".rs" rel then
-            !(builtins.any (other: lib.hasPrefix "${other}/" rel) otherDirs)
+          else if
+            relDir != ""
+            && (
+              rel == relDir
+              || lib.hasPrefix "${relDir}/" rel
+              || (type == "directory" && lib.hasPrefix "${rel}/" relDir)
+            )
+          then
+            true
+          else if builtins.any (other: rel == other || lib.hasPrefix "${other}/" rel) otherDirs then
+            false
           else
             true;
       };
@@ -374,12 +384,12 @@ let
     }) units
   );
 
-  # Purely per-unit source selection so whether a target crate unpacks inline
-  # never depends on whether another unit in the same workspace uses it on host.
-  # Build-time units (`host`, `build.rs` runs, or crates with their own
-  # `build.rs`) get a persistent unpacked `/nix/store` directory so
-  # `env!("CARGO_MANIFEST_DIR")` / `DEP_*_INCLUDE` paths remain valid across
-  # sandboxes; pure target registry crates unpack their tarball inline.
+  # Purely per-unit source selection so whether a crate unpacks inline never
+  # depends on whether another unit in the same workspace uses it differently.
+  # Only `build.rs` runs and crates with their own `build.rs` get a persistent
+  # unpacked `/nix/store` directory so `CARGO_MANIFEST_DIR` / `DEP_*_INCLUDE`
+  # paths remain valid across sandboxes; pure registry crates (both target and
+  # host) unpack their tarball inline.
   srcForUnit =
     u:
     let
@@ -393,7 +403,7 @@ let
         isTarball = false;
         path = unpackedGitByKey.${k};
       }
-    else if u.host || u.is_run_custom_build || hasOwnBuildRun then
+    else if u.is_run_custom_build || hasOwnBuildRun then
       {
         isTarball = false;
         path = unpackedRegistryByKey.${k};

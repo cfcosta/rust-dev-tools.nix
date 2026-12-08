@@ -287,12 +287,20 @@ let
     externalCrates = lib.concatMapStrings (d: "${d}\n") directBuilt.externalDrvs;
     lockHash = builtins.hashString "sha256" lock.lockFileContents;
     featuresJson = builtins.toJSON { inherit buildFeatures buildNoDefaultFeatures; };
+    inputsHash = builtins.hashString "sha256" (
+      builtins.toJSON {
+        buildInputs = map (d: builtins.unsafeDiscardStringContext (d.drvPath or (toString d))) (
+          defaults.buildInputs ++ buildInputs
+        );
+        nativeBuildInputs = map (d: builtins.unsafeDiscardStringContext (d.drvPath or (toString d))) (
+          defaults.nativeBuildInputs ++ nativeBuildInputs ++ [ rust ]
+        );
+      }
+    );
     passAsFile = [ "externalCrates" ];
     env = mergedEnv // {
       CARGO_PROFILE = profile;
     };
-    buildInputs = defaults.buildInputs ++ buildInputs;
-    nativeBuildInputs = defaults.nativeBuildInputs ++ nativeBuildInputs ++ [ rust ];
     buildPhase = ''
       mkdir -p "$out"
       cp "$externalCratesPath" "$out/external-crates.txt"
