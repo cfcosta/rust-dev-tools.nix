@@ -713,7 +713,7 @@ let
         ++ lib.optional (ownBuildRunDrv != null) "${ownBuildRunDrv}";
     in
     mkDrv {
-      pname = "rust-crate-${u.pkg_name}${suffix}";
+      pname = "crate-${u.pkg_name}${suffix}";
       version = u.pkg_version;
       dontUnpack = true;
       dontPatch = true;

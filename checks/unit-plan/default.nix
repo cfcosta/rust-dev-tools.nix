@@ -37,8 +37,7 @@ let
     src = ../runtime-closure/fixture;
   };
   units = package: map (unit: unit.drvPath) package.cargoArtifacts.passthru.layers;
-  smallvecCrate =
-    package: lib.filter (path: lib.hasInfix "rust-crate-smallvec-" path) (units package);
+  smallvecCrate = package: lib.filter (path: lib.hasInfix "crate-smallvec-" path) (units package);
 in
 assert lib.assertMsg (
   builtins.length base.cargoArtifacts.passthru.layers == 1

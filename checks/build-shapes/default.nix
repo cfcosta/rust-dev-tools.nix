@@ -110,10 +110,10 @@ let
     '';
   };
   supportCrate = lib.findFirst (
-    u: lib.hasInfix "rust-crate-rdt-shape-support-" u.drvPath && !lib.hasInfix "-test-" u.drvPath
+    u: lib.hasInfix "crate-rdt-shape-support-" u.drvPath && !lib.hasInfix "-test-" u.drvPath
   ) (throw "missing rdt-shape-support crate") selected.cargoArtifacts.passthru.units;
   cfgIfCrate = lib.findFirst (
-    u: lib.hasInfix "rust-crate-cfg-if-" u.drvPath
+    u: lib.hasInfix "crate-cfg-if-" u.drvPath
   ) (throw "missing cfg-if crate") selected.cargoArtifacts.passthru.units;
   supportClosure = pkgs.closureInfo { rootPaths = [ supportCrate ]; };
 in

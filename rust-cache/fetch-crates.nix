@@ -44,7 +44,7 @@ let
           or (throw "fetch-crates.nix: unsupported registry source: ${pkg.source}");
     in
     pkgs.fetchurl {
-      name = "crate-${pkg.name}-${pkg.version}.tar.gz";
+      name = "crate-source-${pkg.name}-${pkg.version}.tar.gz";
       url = "${downloadUrl}/${pkg.name}/${pkg.version}/download";
       sha256 = pkg.checksum;
     };
@@ -54,7 +54,7 @@ let
     let
       crateTarball = registryCrateTarball pkg;
     in
-    pkgs.runCommand "${pkg.name}-${pkg.version}"
+    pkgs.runCommand "crate-source-${pkg.name}-${pkg.version}"
       {
         strictDeps = true;
         __structuredAttrs = true;
@@ -116,7 +116,7 @@ let
         };
       };
     in
-    pkgs.runCommand "git-crate-${pkg.name}-${pkg.version}" { strictDeps = true; } ''
+    pkgs.runCommand "crate-source-git-${pkg.name}-${pkg.version}" { strictDeps = true; } ''
       if [ -d "${singleVendor}/${pkg.name}-${pkg.version}" ]; then
         cp -R "${singleVendor}/${pkg.name}-${pkg.version}" "$out"
       else
