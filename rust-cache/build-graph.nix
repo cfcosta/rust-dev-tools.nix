@@ -793,7 +793,8 @@ EOF
     let
       u = builtins.elemAt units i;
       testDrv = crateDrvs.${toString i};
-      testExe = "${testDrv}/${u.crate_name}-${u.svh_seed}";
+      testExeName = "${u.crate_name}-${u.svh_seed}";
+      testExe = "${testDrv}/${testExeName}";
       crateSrc = srcForUnit u;
       ownBuildRunDep = lib.findFirst (d: d.is_build_script_run) null u.deps;
       ownBuildRunDrv =
@@ -813,6 +814,17 @@ EOF
         ) binDeps
       );
       manifestDirExpr = if u.rel_dir == "" then "$NIX_BUILD_TOP/ws" else "$NIX_BUILD_TOP/ws/${u.rel_dir}";
+      stageTestBins = lib.concatMapStrings (
+        d:
+        let
+          depUnit = builtins.elemAt units d.index;
+          depDrv = crateDrvs.${toString d.index};
+        in
+        ''
+          cp --reflink=auto -p -- ${lib.escapeShellArg "${depDrv}/${depUnit.crate_name}"} \
+            "$target_dir"/${lib.escapeShellArg depUnit.target_name}
+        ''
+      ) binDeps;
       targetKind = if u.target_kind != [ ] then builtins.head u.target_kind else "bin";
       binId = "${u.pkg_name}::${u.target_name}";
       nextestCargoMeta = builtins.toJSON {
@@ -862,7 +874,7 @@ EOF
             binary-name = u.target_name;
             package-id = u.pkg_id;
             kind = targetKind;
-            binary-path = testExe;
+            binary-path = "__TEST_EXE__";
             build-platform = "target";
           };
         };
@@ -893,6 +905,17 @@ EOF
           ${lib.optionalString (ownBuildRunDrv != null) ''
             source "${ownBuildRunDrv}/rustc.env"
           ''}
+          # Many integration tests locate their binary via current_exe()
+          # instead of CARGO_BIN_EXE. Use real files, since current_exe()
+          # resolves symlinks to the isolated crate in the Nix store.
+          target_dir="$NIX_BUILD_TOP/test-target"
+          test_exe=${lib.escapeShellArg testExe}
+          ${lib.optionalString (binDeps != [ ]) ''
+            mkdir -p "$target_dir/deps"
+            test_exe="$target_dir/deps/${testExeName}"
+            cp --reflink=auto -p -- ${lib.escapeShellArg testExe} "$test_exe"
+            ${stageTestBins}
+          ''}
           ${
             if useNextest then
               ''
@@ -901,7 +924,6 @@ EOF
                 ws_root="$NIX_BUILD_TOP/ws"
                 manifest_path="${manifestDirExpr}/Cargo.toml"
                 src_path="${manifestDirExpr}/${u.src_rel}"
-                target_dir="$work/target"
                 sed \
                   -e "s|__WS_ROOT__|$ws_root|g" \
                   -e "s|__MANIFEST_PATH__|$manifest_path|g" \
@@ -910,6 +932,7 @@ EOF
                   "$nextestCargoMetaPath" > "$work/cargo-meta.json"
                 sed \
                   -e "s|__TARGET_DIR__|$target_dir|g" \
+                  -e "s|__TEST_EXE__|$test_exe|g" \
                   "$nextestBinMetaPath" > "$work/bin-meta.json"
                 cd "$ws_root"
                 "${pkgs.cargo-nextest}/bin/cargo-nextest" nextest run \
@@ -919,8 +942,8 @@ EOF
               ''
             else
               ''
-                echo "Running test ${u.pkg_name} (${u.target_name}): ${testExe}"
-                (cd "${manifestDirExpr}" && "${testExe}")
+                echo "Running test ${u.pkg_name} (${u.target_name}): $test_exe"
+                (cd "${manifestDirExpr}" && "$test_exe")
               ''
           }
           echo ok > "$out"
