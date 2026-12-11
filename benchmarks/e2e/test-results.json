@@ -1,0 +1,332 @@
+{
+  "default": {
+    "ripgrep": {
+      "cargo": {
+        "status": 101,
+        "counts": {
+          "ok": 122,
+          "FAILED": 291
+        }
+      },
+      "crane": {
+        "status": 1,
+        "counts": {
+          "ok": 122,
+          "FAILED": 291
+        },
+        "matches_cargo": true,
+        "missing_tests": 0,
+        "different_or_extra_tests": 0,
+        "missing_examples": [],
+        "different_or_extra_examples": []
+      },
+      "direct": {
+        "status": 0,
+        "counts": {
+          "ok": 413
+        },
+        "matches_cargo": false,
+        "missing_tests": 291,
+        "different_or_extra_tests": 291,
+        "missing_examples": [
+          [
+            "binary::after_match1_explicit_count",
+            "FAILED"
+          ],
+          [
+            "binary::after_match1_explicit",
+            "FAILED"
+          ],
+          [
+            "binary::after_match1_explicit_text",
+            "FAILED"
+          ],
+          [
+            "binary::after_match1_implicit_binary",
+            "FAILED"
+          ],
+          [
+            "binary::after_match1_implicit_count",
+            "FAILED"
+          ],
+          [
+            "binary::after_match1_implicit_count_binary",
+            "FAILED"
+          ],
+          [
+            "binary::after_match1_implicit",
+            "FAILED"
+          ],
+          [
+            "binary::after_match1_implicit_path",
+            "FAILED"
+          ]
+        ],
+        "different_or_extra_examples": [
+          [
+            "binary::after_match1_explicit",
+            "ok"
+          ],
+          [
+            "binary::after_match1_stdin",
+            "ok"
+          ],
+          [
+            "binary::after_match1_explicit_text",
+            "ok"
+          ],
+          [
+            "feature::context_sep_empty",
+            "ok"
+          ],
+          [
+            "binary::after_match1_explicit_count",
+            "ok"
+          ],
+          [
+            "binary::before_match1_explicit",
+            "ok"
+          ],
+          [
+            "feature::context_sep_default",
+            "ok"
+          ],
+          [
+            "binary::before_match2_explicit",
+            "ok"
+          ]
+        ],
+        "matches_crane": false
+      }
+    },
+    "just": {
+      "cargo": {
+        "status": 101,
+        "counts": {
+          "ok": 500,
+          "FAILED": 893,
+          "ignored": 7
+        }
+      },
+      "crane": {
+        "status": 1,
+        "counts": {
+          "ok": 500,
+          "FAILED": 893,
+          "ignored": 7
+        },
+        "matches_cargo": true,
+        "missing_tests": 0,
+        "different_or_extra_tests": 0,
+        "missing_examples": [],
+        "different_or_extra_examples": []
+      },
+      "direct": {
+        "status": 1,
+        "counts": {
+          "ok": 1366,
+          "ignored": 7,
+          "FAILED": 27
+        },
+        "matches_cargo": false,
+        "missing_tests": 866,
+        "different_or_extra_tests": 866,
+        "missing_examples": [
+          [
+            "alias::alias_in_submodule",
+            "FAILED"
+          ],
+          [
+            "alias_style::default",
+            "FAILED"
+          ],
+          [
+            "alias::alias_nested_module",
+            "FAILED"
+          ],
+          [
+            "alias_style::multiple",
+            "FAILED"
+          ],
+          [
+            "alias::unknown_nested_alias",
+            "FAILED"
+          ],
+          [
+            "alias_style::right",
+            "FAILED"
+          ],
+          [
+            "alias_style::separate",
+            "FAILED"
+          ],
+          [
+            "alias_style::left",
+            "FAILED"
+          ]
+        ],
+        "different_or_extra_examples": [
+          [
+            "allow_missing::allow_missing_does_not_apply_to_compilation_errors",
+            "ok"
+          ],
+          [
+            "alias::unknown_nested_alias",
+            "ok"
+          ],
+          [
+            "assertions::assert_fail",
+            "ok"
+          ],
+          [
+            "allow_missing::allow_missing_does_not_apply_to_other_subcommands",
+            "ok"
+          ],
+          [
+            "assignment::set_export_parse_error",
+            "ok"
+          ],
+          [
+            "attributes::duplicate_attributes_are_disallowed",
+            "ok"
+          ],
+          [
+            "attributes::multiple_attributes_one_line_duplicate_check",
+            "ok"
+          ],
+          [
+            "assignment::invalid_attributes_are_an_error",
+            "ok"
+          ]
+        ],
+        "matches_crane": false
+      }
+    }
+  },
+  "legacy_layout": {
+    "ripgrep": {
+      "cargo": {
+        "status": 0,
+        "counts": {
+          "ok": 413
+        }
+      },
+      "crane": {
+        "status": 0,
+        "counts": {
+          "ok": 413
+        },
+        "matches_cargo": true,
+        "missing_tests": 0,
+        "different_or_extra_tests": 0,
+        "missing_examples": [],
+        "different_or_extra_examples": []
+      },
+      "direct": {
+        "status": 0,
+        "counts": {
+          "ok": 413
+        },
+        "matches_cargo": true,
+        "missing_tests": 0,
+        "different_or_extra_tests": 0,
+        "missing_examples": [],
+        "different_or_extra_examples": [],
+        "matches_crane": true
+      }
+    },
+    "just": {
+      "cargo": {
+        "status": 101,
+        "counts": {
+          "ok": 1389,
+          "ignored": 7,
+          "FAILED": 3
+        }
+      },
+      "crane": {
+        "status": 1,
+        "counts": {
+          "ok": 1366,
+          "ignored": 7,
+          "FAILED": 27
+        },
+        "matches_cargo": false,
+        "missing_tests": 24,
+        "different_or_extra_tests": 25,
+        "missing_examples": [
+          [
+            "choose::status_error",
+            "ok"
+          ],
+          [
+            "backticks::trailing_newlines_are_stripped",
+            "ok"
+          ],
+          [
+            "edit::editor_working_directory",
+            "ok"
+          ],
+          [
+            "edit::status_error",
+            "ok"
+          ],
+          [
+            "functions::env_var_functions",
+            "ok"
+          ],
+          [
+            "functions::path_functions2",
+            "ok"
+          ],
+          [
+            "functions::path_functions",
+            "ok"
+          ],
+          [
+            "imports::shebang_recipes_in_imports_in_root_run_in_justfile_directory",
+            "ok"
+          ]
+        ],
+        "different_or_extra_examples": [
+          [
+            "backticks::trailing_newlines_are_stripped",
+            "FAILED"
+          ],
+          [
+            "choose::status_error",
+            "FAILED"
+          ],
+          [
+            "edit::editor_working_directory",
+            "FAILED"
+          ],
+          [
+            "edit::status_error",
+            "FAILED"
+          ],
+          [
+            "export::setting_override_undefined",
+            "ok"
+          ],
+          [
+            "functions::env_var_functions",
+            "FAILED"
+          ],
+          [
+            "functions::path_functions",
+            "FAILED"
+          ],
+          [
+            "functions::path_functions2",
+            "FAILED"
+          ]
+        ]
+      }
+    }
+  },
+  "rdt_matches_crane_legacy": {
+    "ripgrep": true,
+    "just": true
+  }
+}

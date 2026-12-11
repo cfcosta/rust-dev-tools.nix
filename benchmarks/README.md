@@ -22,6 +22,9 @@ end-to-end Cargo or Nix builds.
 
 ## End-to-end comparisons
 
+See the [pinned ripgrep and just benchmark](e2e/README.md) for the runnable
+comparison with Cargo, Cargo+sccache, and Crane.
+
 The planner fixture is not a substitute for measuring real builds. Hold the
 Rust toolchain, profile, target, feature selection, linker, and available cores
 constant. Compare Cargo with and without sccache and compare against a
