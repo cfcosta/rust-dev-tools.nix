@@ -175,6 +175,7 @@
             // import ./checks/workspace-source { inherit pkgs self; }
             // import ./checks/build-script-parity { inherit pkgs self; }
             // import ./checks/source-identity { inherit pkgs; }
+            // import ./checks/target-source { inherit pkgs self; }
             // import ./checks/test-layout { inherit pkgs self; }
             // import ./checks/unit-plan { inherit pkgs self; };
         };

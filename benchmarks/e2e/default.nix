@@ -75,7 +75,7 @@ let
     }
   );
   direct =
-    doCheck:
+    doCheck: scoped:
     rdt.buildRustPackage (
       common
       // {
@@ -84,6 +84,19 @@ let
         cargoPackages = [ workload ];
         buildFeatures = features;
         buildInputs = native;
+        targetSourceFiles = lib.optionalAttrs (scoped && workload == "just") {
+          "src/lib.rs" = [
+            "CHANGELOG.md"
+          ]
+          ++ map (file: "src/${file}") (
+            builtins.attrNames (
+              lib.filterAttrs (file: type: file != "main.rs" && type == "regular") (
+                builtins.readDir "${source}/src"
+              )
+            )
+          );
+          "src/main.rs" = [ ];
+        };
         crateOverrides = lib.optionalAttrs (workload == "ripgrep") {
           pcre2-sys = _: {
             buildInputs = native;
@@ -134,8 +147,10 @@ in
       }
     ]
   );
-  direct = direct false;
+  direct = direct false false;
+  directScoped = direct false true;
   crane = packaged false;
-  testDirect = direct true;
+  testDirect = direct true false;
+  testDirectScoped = direct true true;
   testCrane = packaged true;
 }

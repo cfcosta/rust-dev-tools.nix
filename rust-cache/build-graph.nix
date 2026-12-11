@@ -16,6 +16,7 @@
   graphStubSource,
   lockFile,
   isolateWorkspaceMembers,
+  targetSourceFiles,
   crates,
   crateOverrides,
   env,
@@ -122,8 +123,7 @@ let
   # proc macros, tests). Only split the source if the caller knows their members
   # do not read sibling member files.
   memberDirs = builtins.attrNames (graph.workspace_members or { });
-  scopeWorkspace =
-    isolateWorkspaceMembers && !lib.isDerivation src && builtins.length memberDirs > 1;
+  scopeWorkspace = isolateWorkspaceMembers && !lib.isDerivation src && builtins.length memberDirs > 1;
 
   workspaceSrcFor =
     relDir:
@@ -165,6 +165,57 @@ let
       value = workspaceSrcFor d;
     }) (lib.unique (memberDirs ++ [ "" ]))
   );
+
+  # Entries describe the complete source inputs of ordinary compile units.
+  # Copy exactly these files so an undeclared include cannot read stale data.
+  targetSources = builtins.mapAttrs (
+    entry: inputs:
+    let
+      paths = [
+        "Cargo.toml"
+        entry
+      ]
+      ++ inputs;
+      validPath =
+        path:
+        builtins.isString path
+        && builtins.all (part: part != "" && part != "." && part != "..") (lib.splitString "/" path);
+      sourceRoot = toString (src.origSrc or src);
+      pathSet = lib.genAttrs paths (_: true);
+      filesByParent = builtins.groupBy builtins.dirOf paths;
+      existingFiles =
+        parent: files:
+        let
+          directory = toString src + "/${parent}";
+          entries = builtins.readDir directory;
+        in
+        builtins.pathExists directory
+        && builtins.all (file: (entries.${builtins.baseNameOf file} or null) == "regular") files;
+      ancestors =
+        path:
+        let
+          parent = builtins.dirOf path;
+        in
+        lib.optionals (parent != ".") ([ parent ] ++ ancestors parent);
+      directories = lib.genAttrs (lib.concatMap ancestors paths) (_: true);
+    in
+    assert lib.assertMsg (
+      builtins.isList inputs && builtins.all validPath paths
+    ) "buildRustPackage: targetSourceFiles.${entry} expects workspace-relative paths";
+    assert lib.assertMsg (builtins.all (parent: existingFiles parent filesByParent.${parent}) (
+      builtins.attrNames filesByParent
+    )) "buildRustPackage: targetSourceFiles.${entry} must name existing regular files";
+    lib.cleanSourceWith {
+      inherit src;
+      name = "rdt-target-source";
+      filter =
+        path: type:
+        let
+          rel = lib.removePrefix (sourceRoot + "/") (toString path);
+        in
+        pathSet ? ${rel} || (type == "directory" && directories ? ${rel});
+    }
+  ) targetSourceFiles;
 
   overrides = pkgs.defaultCrateOverrides // crateOverrides;
 
@@ -373,14 +424,21 @@ let
         path = tarballRegistryByKey.${k};
       };
 
-  stageWorkspaceScript = crateSrc: ''
-    ${if scopeWorkspace then ''
-      cp -R ${graphStubSource} "$NIX_BUILD_TOP/ws"
-      chmod -R u+w "$NIX_BUILD_TOP/ws"
-      cp -Rf ${crateSrc}/. "$NIX_BUILD_TOP/ws/"
-    '' else ''
-      cp -R ${crateSrc} "$NIX_BUILD_TOP/ws"
-    ''}
+  stageWorkspaceScript = crateSrc: stageWorkspaceWithStubs scopeWorkspace crateSrc;
+
+  stageWorkspaceWithStubs = useStubs: crateSrc: ''
+    ${
+      if useStubs then
+        ''
+          cp -R ${graphStubSource} "$NIX_BUILD_TOP/ws"
+          chmod -R u+w "$NIX_BUILD_TOP/ws"
+          cp -Rf ${crateSrc}/. "$NIX_BUILD_TOP/ws/"
+        ''
+      else
+        ''
+          cp -R ${crateSrc} "$NIX_BUILD_TOP/ws"
+        ''
+    }
     chmod -R u+w "$NIX_BUILD_TOP/ws"
     cp ${lockFile} "$NIX_BUILD_TOP/ws/Cargo.lock"
     export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$NIX_BUILD_TOP/ws/target}"
@@ -465,8 +523,21 @@ let
     i: u:
     let
       ov = builtins.elemAt unitOverrides i;
-      crateSrc = srcForUnit u;
       isPath = u.kind == "path";
+      entry = if u.rel_dir == "" then u.src_rel else "${u.rel_dir}/${u.src_rel}";
+      projectedSource =
+        if
+          isPath
+          && u.mode == "build"
+          && !u.is_build_script
+          && !lib.isDerivation src
+          && preBuild == ""
+          && ov.preBuild == ""
+        then
+          targetSources.${entry} or null
+        else
+          null;
+      crateSrc = if projectedSource == null then srcForUnit u else projectedSource;
       useRlibs = u.needs_rlib_deps;
 
       ownBuildRunDep = lib.findFirst (d: d.is_build_script_run) null u.deps;
@@ -720,7 +791,9 @@ let
         ];
       buildPhase = ''
         mkdir -p "$out"
-        ${lib.optionalString isPath (stageWorkspaceScript crateSrc)}
+        ${lib.optionalString isPath (
+          stageWorkspaceWithStubs (projectedSource == null && scopeWorkspace) crateSrc
+        )}
         ${lib.optionalString unpackTarball ''
           mkdir -p "$NIX_BUILD_TOP/crate-src"
           tar xf "${crateSrc.path}" -C "$NIX_BUILD_TOP/crate-src" --strip-components=1

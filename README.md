@@ -126,6 +126,7 @@ This is a supported subset of the Nixpkgs builder interface, not a drop-in repla
 | `nativeCheckInputs` | Tools the tests need, in test derivations only. |
 | `preBuild` | Commands before `rustc` in workspace crate derivations (such as copying generated assets into the source). |
 | `isolateWorkspaceMembers` | Default `false`. Enable for path sources whose workspace members never read sibling-member files at build or test time. Keeps unrelated member edits out of local crate cache keys. |
+| `targetSourceFiles` | Optional map from workspace-relative target entry files to their additional workspace-relative source files. Applies to ordinary compilation of local targets. |
 | `postInstall` | Additional final-package installation commands. |
 | `postFixup` | Final-package commands after fixup, such as `wrapProgram`. |
 | `desktopItems` | Desktop entries for `copyDesktopItems`, which must be in `nativeBuildInputs`. |
@@ -143,6 +144,16 @@ Hash-based vendoring options, raw Cargo flags, custom build phases, patches, and
 ## Cache behavior
 
 Cargo generates the unit graph offline from a lightweight source tree with real manifests and stub target files. Only planning sees the stubs by default. Compilation and tests see the full workspace source so `include_str!`, build scripts, proc macros, and tests can read sibling files. If your workspace never reads another member's files directly, opt in to `isolateWorkspaceMembers` to keep unrelated member edits out of local unit keys. External crate reuse does not require this option.
+
+Use `targetSourceFiles` when you can enumerate an individual compile target's
+source inputs. For example, `{ "src/lib.rs" = [ "src/config.rs" "assets/config.toml" ]; "src/main.rs" = [ ]; }`
+gives the library its own source key. Each projection includes its entry file,
+the root manifest, and the effective lockfile. List all other files the compile
+can observe, including member manifests, proc macro inputs, and files whose
+existence or directory membership affects compilation. Builds stage the listed
+files and their parent directories. Targets without a declaration, build
+scripts, test compilation, and builds with pre-build hooks or derivation
+sources use the regular source selection.
 
 Nix caches individual rustc units, including external libraries, build scripts, and proc macros. Matching source, features, profiles, toolchains, and inputs can share artifacts across different projects without restoring a Cargo target archive. IDE-only components and linker choices do not invalidate shared pure Rust libraries. The dev-shell commands still run Cargo and use sccache.
 

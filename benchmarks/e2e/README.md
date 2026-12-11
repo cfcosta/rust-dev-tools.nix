@@ -64,3 +64,8 @@ lines and include every dependency phase. The counts are lane-specific rather
 than directly interchangeable. Process RSS is recorded for the local Cargo
 command tree only. Nix and sccache can execute work in separate daemons, so these
 are not whole-system memory comparisons.
+
+To try per-target source inputs on `just`, build `directScoped` with
+`--argstr workload just` using the same Nix expression. Build the base variant
+once to seed its scoped library cache, then time fresh variants such as
+`--argstr variant edit1`. Use `direct` as the full-workspace control.

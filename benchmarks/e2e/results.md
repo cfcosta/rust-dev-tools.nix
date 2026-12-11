@@ -80,3 +80,21 @@ sandbox. Local Cargo with the legacy layout also failed three shell/editor
 tests. This is executor parity under the tested Nix environment, not a claim
 that just's full test suite is green there. All 33 repository flake checks
 passed on x86_64 Linux.
+
+## Per-target source prototype
+
+On the same host, three fresh edits to `just`'s entry point took 19.017,
+16.068, and 14.904 seconds with full-workspace inputs. With the explicit
+target manifests they took 2.238, 2.288, and 2.279 seconds. The median fell
+from **16.068 to 2.279 seconds**. Nix started one Rust compile derivation per
+edit instead of two. All three binaries reported the expected edit marker,
+and each matched the corresponding baseline binary byte for byte. Five
+interleaved no-op samples had medians of
+0.498 seconds and 0.494 seconds respectively.
+
+The prototype uses the same Rust release, profile, and job count as the
+original build experiment. The scoped cache was seeded with the base
+source before timing the edits. The scoped build matched the names and
+outcomes of all 1,400 upstream tests in the previous full-workspace run,
+including its 27 failures and seven ignored tests. All 34 Linux flake
+checks passed. The earlier Cargo edit median was 0.390 seconds.

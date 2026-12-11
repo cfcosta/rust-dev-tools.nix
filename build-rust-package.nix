@@ -26,6 +26,7 @@
   nativeCheckInputs ? [ ],
   preBuild ? "",
   isolateWorkspaceMembers ? false,
+  targetSourceFiles ? { },
   postInstall ? "",
   postFixup ? "",
   desktopItems ? [ ],
@@ -265,6 +266,7 @@ let
       graphStubSource
       lockFile
       isolateWorkspaceMembers
+      targetSourceFiles
       crates
       crateOverrides
       nativeCheckInputs
@@ -407,6 +409,8 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   builtins.isList buildFeatures && builtins.all builtins.isString buildFeatures
 ) "buildRustPackage: buildFeatures must be a list of feature names";
+assert lib.assertMsg (builtins.isAttrs targetSourceFiles)
+  "buildRustPackage: targetSourceFiles must be an attribute set";
 assert lib.assertMsg (
   !(mergedEnv ? CARGO_PROFILE)
 ) "buildRustPackage: env.CARGO_PROFILE is reserved; select the shared profile with buildType";
