@@ -616,9 +616,17 @@ let
         "-C"
         "debug-assertions=on"
       ]
+      ++ lib.optionals (!prof.debug_assertions && prof.opt_level == "0") [
+        "-C"
+        "debug-assertions=off"
+      ]
       ++ lib.optionals prof.overflow_checks [
         "-C"
         "overflow-checks=on"
+      ]
+      ++ lib.optionals (!prof.overflow_checks && prof.debug_assertions) [
+        "-C"
+        "overflow-checks=off"
       ]
       ++ lib.optionals (prof.panic != "unwind") [
         "-C"

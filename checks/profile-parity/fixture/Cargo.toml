@@ -1,0 +1,16 @@
+[package]
+name = "profile-probe"
+version = "0.1.0"
+edition = "2021"
+
+[profile.assertions-off]
+inherits = "release"
+opt-level = 0
+debug-assertions = false
+overflow-checks = true
+
+[profile.overflow-off]
+inherits = "release"
+opt-level = 0
+debug-assertions = true
+overflow-checks = false
