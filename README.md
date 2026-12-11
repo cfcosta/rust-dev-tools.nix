@@ -1,6 +1,6 @@
 # rust-dev-tools.nix
 
-Rust toolchains, development commands, and Nix package builds for Rust projects. The package builder compiles dependencies in a separate derivation and reuses them after application-only edits. Nixpkgs is the only input: the toolchains come from Rust's official release manifests and the Cargo build stages live in this repository.
+Rust toolchains, development commands, and Nix package builds for Rust projects. The package builder uses Cargo to resolve a locked dependency graph, then runs rustc and rustdoc in individual Nix derivations. Identical dependency units can be reused after application edits and across projects. Nixpkgs is the only flake input, and toolchains come from Rust's official release manifests.
 
 ## Build a project
 
@@ -103,7 +103,7 @@ rdt.buildRustPackage {
 }
 ```
 
-Use features and paths that exist in your project. Both compilation stages receive the same profile, features, native inputs, and environment. `postInstall` runs only for the final package.
+Use features and paths that exist in your project. Cargo resolves features and profiles per unit. Package-level inputs and environment apply to local crates. Use `crateOverrides` to configure external crates. `postInstall` runs only for the final package.
 
 ## Supported package arguments
 
@@ -115,8 +115,8 @@ This is a supported subset of the Nixpkgs builder interface, not a drop-in repla
 | `name` | Final derivation name; defaults to the setup `name`. |
 | `pname`, `version` | Optional package identity overrides. The builder reads omitted values from the root manifest. Supply them when the root is a workspace without package identity. |
 | `cargoLock` | Omit to discover `src/Cargo.lock`, or set `{ lockFile = ./Cargo.lock; outputHashes = { }; }`. These are the only accepted nested fields. |
-| `buildInputs`, `nativeBuildInputs` | Additional inputs for both compilation stages. Configured dependencies and platform tools are included first. |
-| `env` | Package environment overrides for both stages. |
+| `buildInputs`, `nativeBuildInputs` | Additional inputs for local crates and final packaging. Use `crateOverrides` for external crates. |
+| `env` | Local crate and final package environment overrides. Use `crateOverrides` for external crates and `RUSTFLAGS` for target compiler flags. |
 | `buildType` | Cargo profile, default `"release"`. `"debug"` maps to Cargo's `"dev"` profile. |
 | `buildFeatures`, `buildNoDefaultFeatures` | Feature list and default-feature toggle; defaults are `[ ]` and `false`. |
 | `cargoPackages` | Workspace packages to build and install, as `--package` arguments; defaults to `[ ]`, Cargo's default selection. |
@@ -125,6 +125,7 @@ This is a supported subset of the Nixpkgs builder interface, not a drop-in repla
 | `useNextest` | Run the compiled test binaries with `cargo-nextest` instead of direct execution; defaults to `false`. |
 | `nativeCheckInputs` | Tools the tests need, in test derivations only. |
 | `preBuild` | Commands before `rustc` in workspace crate derivations (such as copying generated assets into the source). |
+| `isolateWorkspaceMembers` | Default `false`. Enable for path sources whose workspace members never read sibling-member files at build or test time. Keeps unrelated member edits out of local crate cache keys. |
 | `postInstall` | Additional final-package installation commands. |
 | `postFixup` | Final-package commands after fixup, such as `wrapProgram`. |
 | `desktopItems` | Desktop entries for `copyDesktopItems`, which must be in `nativeBuildInputs`. |
@@ -133,38 +134,19 @@ This is a supported subset of the Nixpkgs builder interface, not a drop-in repla
 | `crateOverrides` | Native inputs, `env`, and `preBuild` by crate name, in the form of Nixpkgs' `defaultCrateOverrides`. |
 | `meta`, `passthru` | Final-package metadata and caller passthru attributes. `passthru.cargoArtifacts` and `passthru.buildOnly` are reserved. |
 
-For Git dependencies, place source hashes in `cargoLock.outputHashes`, keyed by `"crate-name-version"`. A supplied lockfile replaces `src/Cargo.lock` in both compilation stages. The builder reads its contents before removing source-path context, so `cargoLock.lockFile = "${src}/Cargo.lock"` does not make unrelated source edits invalidate dependencies. Changed lockfile contents still invalidate the dependency artifacts.
+For Git dependencies, place source hashes in `cargoLock.outputHashes`, keyed by `"crate-name-version"`. A supplied lockfile replaces the workspace lockfile in graph planning, local builds, and final packaging. Its path context is discarded after reading, so using `"${src}/Cargo.lock"` does not by itself invalidate external crates on source edits.
 
-Environment precedence is generated defaults, then `setup`'s `env`, then the package `env`. Later values replace earlier ones, including compiler and target-linker overrides. An explicit `RUSTFLAGS` replaces the generated linker flags in both compilation stages. `CARGO_PROFILE` is reserved in user environment sets; select the profile with `buildType`. `CARGO_HOME` and `CARGO_TARGET_DIR` receive build-local defaults unless supplied in the shared environment.
+Package `env` takes precedence over setup `env` for local units. An explicit package `RUSTFLAGS` replaces the generated linker flags. `CARGO_PROFILE` is reserved. Select the profile with `buildType`.
 
-The builder rejects hash-based vendoring options such as `cargoHash` and `cargoSha256`, vendor-directory overrides, raw Cargo flags, custom build and check phases, patches, Nextest filters, auditing options, and sysroot controls. Preprocess source outside this builder, or in `preBuild`; the dependency stage builds stubs of the local crates, so `preBuildDependencies` cannot reach them. There is no public `cargoArtifacts` input or separate dependency-stage options object.
-
-`createRustPlatform` remains available as the existing lower-level toolchain platform export. It is not the cached package workflow described here.
+Hash-based vendoring options, raw Cargo flags, custom build phases, patches, and Nextest filters are not supported. Preprocess the source outside the builder or in `preBuild`. For Nixpkgs' Cargo-driven build path, use the lower-level `createRustPlatform` export.
 
 ## Cache behavior
 
-An edit to an existing local Rust source file normally reuses compiled external dependencies. Local workspace and path crates are rebuilt from their real sources in the final stage. A dependency feature change, toolchain change, profile change, native-input change, or relevant Cargo configuration change can invalidate the dependency artifacts.
+Cargo generates the unit graph offline from a lightweight source tree with real manifests and stub target files. Only planning sees the stubs by default. Compilation and tests see the full workspace source so `include_str!`, build scripts, proc macros, and tests can read sibling files. If your workspace never reads another member's files directly, opt in to `isolateWorkspaceMembers` to keep unrelated member edits out of local unit keys. External crate reuse does not require this option.
 
-The dependency stage builds a stub project from manifests, Cargo configuration, and Rust-file names, without reading Rust source contents. The final stage restores the compiled target directory and builds the real sources. A different dummy build-script path forces Cargo to rebuild local crates and execute their real build scripts. Cargo JSON identifies the workspace binaries and native libraries to install.
+Nix caches individual rustc units, including external libraries, build scripts, and proc macros. Matching source, features, profiles, toolchains, and inputs can share artifacts across different projects without restoring a Cargo target archive. IDE-only components and linker choices do not invalidate shared pure Rust libraries. The dev-shell commands still run Cargo and use sccache.
 
-The builder preserves Cargo fingerprints and lets Cargo decide whether each external artifact is fresh. It does not force reuse when compilation settings differ. Referencing the whole application source from an environment variable or another shared input can also make source edits invalidate dependencies.
-
-Unrelated files included in `src` can still invalidate the final package. Filter your source when appropriate, without excluding files needed by build scripts or `include_str!`.
-
-Both stages pass rustc `--remap-path-prefix` for the vendored crates and the toolchain, so the panic locations compiled into a binary do not keep either in its runtime closure; `package.buildOnly` lists the two paths. The dependency derivation is a build input only, so garbage collection removes it unless something roots the package's build.
-
-The returned package exposes `package.cargoArtifacts` for inspecting the dependency derivation. It is diagnostic output, not an artifact override. Change compilation settings through `buildRustPackage` arguments rather than a later `overrideAttrs`, which is outside the shared-input guarantee.
-
-See [the local caching decision](docs/decisions/local-cache.md) for the implementation choice and compatibility limits.
-
-## Share compiled crates between builds
-
-`rdt.buildRustPackage` resolves Cargo's exact dependency graph offline (`cargo metadata` + `cargo --unit-graph`) and compiles **every crate directly with `rustc`** in its own Nix derivation — covering registry crates, git dependencies, build scripts, proc-macros, individual workspace member crates, tests, and doctests, with zero `.tar.zst` archive packing/unpacking and zero Cargo fingerprint mismatches.
-
-Each crate derivation's hash depends strictly on its own source, its direct `--extern` inputs, and Cargo's resolved per-unit profile and features:
-- **Cross-project sharing**: Host proc-macros and build-script dependencies share across projects even when workspace `[profile.release]` differs; target crates share whenever version, resolved features, and per-unit profile match. Linker flags (`mold`/`lld`) apply only to final link steps so linker choices never invalidate `.rlib` caches, and `buildToolchain` strips IDE-only components (`clippy`, `rust-analyzer`, `rust-src`, `rustfmt`, `llvm-tools`).
-- **Per-workspace-crate caching**: Each workspace member compiles and runs its tests in its own derivation scoped to its own `.rs` files (plus shared workspace assets and sibling target stubs for workspace-aware proc-macros like `sqlx::query!`), so editing one crate or adding submodule `.rs` files never rebuilds sibling workspace crates or external dependencies.
-- **Dev-shell caching**: `devShell` and generated commands enable `sccache` (`RUSTC_WRAPPER`) to share interactive `cargo` compilations across local workspaces and repositories.
+`package.cargoArtifacts` exposes the dependency derivations for inspection. The JSON in `$cargoBuildLog` is a synthesized artifact inventory, not evidence of Cargo freshness or whether Nix actually rebuilt a unit. Compare derivation identities and inspect Nix build logs to check reuse.
 
 Nixpkgs' `defaultCrateOverrides` supply native inputs for common `-sys` crates; give others theirs with `crateOverrides`:
 
@@ -181,9 +163,9 @@ See [the unit derivations decision](docs/decisions/unit-derivations.md) for how 
 
 `src` must be a directory with a root `Cargo.toml`. Omit `cargoLock` only when `src/Cargo.lock` exists. The builder supports packages with library and binary targets, virtual workspaces, in-tree path dependencies, procedural macros, local build scripts, explicit target paths, and named Cargo profiles. Supply explicit `pname` and `version` for a virtual workspace.
 
-Local path dependencies must remain inside `src`. The source planner rejects symlinks in the supplied tree and local packages with a `links` declaration. A local `links` build script can provide metadata needed during dependency compilation, which a stub cannot safely supply.
+Local path dependencies must remain inside `src`. The source planner rejects symlinks in the supplied tree.
 
-The source planner skips `.git` and `target` directories, then parses every nested `Cargo.toml`, including unrelated fixtures and excluded workspace members. All retained manifests must be valid and satisfy the same local-package restrictions. Manifests, Cargo configuration, and the Rust-file inventory are conservative cache inputs, so adding an unused Rust file can invalidate dependencies.
+The source planner skips `.git` and `target` directories, then parses every nested `Cargo.toml`, including unrelated fixtures and excluded workspace members. All retained manifests must be valid and satisfy the same local-package restrictions. Manifests, Cargo configuration, and files used for Cargo target discovery are inputs to the graph planner.
 
 Source planning and lockfile discovery read files during Nix evaluation. Derivation-produced sources or lockfiles therefore require import from derivation (IFD). The current verification covers native x86_64-linux builds. It does not establish Darwin or cross-compilation support.
 
@@ -196,7 +178,7 @@ nix flake check
 bash scripts/verify-cache.sh
 ```
 
-The cache regression exercises the exported builder with source variants and an external dependency. Cargo JSON must mark `cfg-if` fresh while the real application compiles, and the installed binaries must produce different outputs. Matching dependency derivation paths alone does not prove reuse.
+The flake includes Cargo differential checks for profile settings and workspace assets, plus checks for dependency derivation reuse, native linking, tests, and runtime closures. See [the planner benchmark](benchmarks/README.md) for evaluation performance. These checks do not establish full Cargo compatibility or end-to-end performance leadership.
 
 On hosts that inject incompatible curl flags into Nix fetchers, run these commands with the command-local workaround:
 

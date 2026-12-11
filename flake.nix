@@ -172,6 +172,7 @@
             // import ./checks/toolchains { inherit pkgs self; }
             // import ./checks/runtime-closure { inherit pkgs self; }
             // import ./checks/profile-parity { inherit pkgs self; }
+            // import ./checks/workspace-source { inherit pkgs self; }
             // import ./checks/unit-plan { inherit pkgs self; };
         };
 

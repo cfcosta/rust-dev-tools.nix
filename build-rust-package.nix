@@ -25,6 +25,7 @@
   useNextest ? false,
   nativeCheckInputs ? [ ],
   preBuild ? "",
+  isolateWorkspaceMembers ? false,
   postInstall ? "",
   postFixup ? "",
   desktopItems ? [ ],
@@ -262,6 +263,8 @@ let
       target
       src
       graphStubSource
+      lockFile
+      isolateWorkspaceMembers
       crates
       crateOverrides
       nativeCheckInputs
@@ -417,7 +420,7 @@ assert lib.assertMsg (builtins.isString packageName && builtins.isString package
   "buildRustPackage: pname and version must be strings (supply overrides for inherited workspace identity)";
 pkgs.stdenv.mkDerivation (
   {
-    src = directBuilt.cleanPackageSrc;
+    inherit src;
     inherit
       name
       doCheck
@@ -456,6 +459,7 @@ pkgs.stdenv.mkDerivation (
       "rdtCheckResults"
     ];
     configurePhase = ''
+      cp ${lockFile} Cargo.lock
       export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$PWD/target}"
       mkdir -p "$CARGO_TARGET_DIR"
     '';

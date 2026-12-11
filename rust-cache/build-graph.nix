@@ -14,6 +14,8 @@
   target,
   src,
   graphStubSource,
+  lockFile,
+  isolateWorkspaceMembers,
   crates,
   crateOverrides,
   env,
@@ -115,57 +117,17 @@ let
   parsedRustflags = splitShellWords rustflags;
   parsedLinkRustflags = splitShellWords linkRustflags;
 
-  # Per-workspace-member filtered source: includes workspace-root non-member
-  # assets (.sqlx/, Cargo.toml, docs/) plus ONLY this member's own directory,
-  # excluding sibling workspace members (both .rs and non-.rs files) so editing
-  # one member's code or assets never invalidates sibling members.
+  # A Cargo unit can read arbitrary workspace files (include!, build scripts,
+  # proc macros, tests). Only split the source if the caller knows their members
+  # do not read sibling member files.
   memberDirs = builtins.attrNames (graph.workspace_members or { });
-  canFilterSrc = !(lib.isDerivation src);
-
-  ignoredWorkspaceDirs = [
-    ".git"
-    ".jj"
-    ".github"
-    ".claude"
-    ".direnv"
-    "node_modules"
-    "target"
-    "result"
-  ];
-  ignoredWorkspaceFiles = [
-    "flake.nix"
-    "flake.lock"
-    "default.nix"
-    "shell.nix"
-    ".envrc"
-  ];
-
-  cleanPackageSrc =
-    if !canFilterSrc then
-      src
-    else
-      lib.cleanSourceWith {
-        inherit src;
-        name = "workspace-src-all";
-        filter =
-          path: type:
-          let
-            base = builtins.baseNameOf path;
-          in
-          if type == "directory" && builtins.elem base ignoredWorkspaceDirs then
-            false
-          else if type == "regular" && builtins.elem base ignoredWorkspaceFiles then
-            false
-          else
-            true;
-      };
+  scopeWorkspace =
+    isolateWorkspaceMembers && !lib.isDerivation src && builtins.length memberDirs > 1;
 
   workspaceSrcFor =
     relDir:
-    if !canFilterSrc then
+    if !scopeWorkspace then
       src
-    else if builtins.length memberDirs <= 1 then
-      cleanPackageSrc
     else
       let
         otherDirs = builtins.filter (d: d != relDir && d != "") memberDirs;
@@ -180,13 +142,8 @@ let
           path: type:
           let
             rel = lib.removePrefix (srcRoot + "/") (toString path);
-            base = builtins.baseNameOf path;
           in
-          if type == "directory" && builtins.elem base ignoredWorkspaceDirs then
-            false
-          else if type == "regular" && builtins.elem base ignoredWorkspaceFiles then
-            false
-          else if
+          if
             relDir != ""
             && (
               rel == relDir
@@ -416,10 +373,15 @@ let
       };
 
   stageWorkspaceScript = crateSrc: ''
-    cp -R ${graphStubSource} "$NIX_BUILD_TOP/ws"
+    ${if scopeWorkspace then ''
+      cp -R ${graphStubSource} "$NIX_BUILD_TOP/ws"
+      chmod -R u+w "$NIX_BUILD_TOP/ws"
+      cp -Rf ${crateSrc}/. "$NIX_BUILD_TOP/ws/"
+    '' else ''
+      cp -R ${crateSrc} "$NIX_BUILD_TOP/ws"
+    ''}
     chmod -R u+w "$NIX_BUILD_TOP/ws"
-    cp -Rf ${crateSrc}/. "$NIX_BUILD_TOP/ws/"
-    chmod -R u+w "$NIX_BUILD_TOP/ws"
+    cp ${lockFile} "$NIX_BUILD_TOP/ws/Cargo.lock"
     export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$NIX_BUILD_TOP/ws/target}"
     mkdir -p "$CARGO_TARGET_DIR"
     ${lib.optionalString (preBuild != "") ''
@@ -1101,7 +1063,6 @@ EOF
 in
 {
   inherit
-    cleanPackageSrc
     crateDrvs
     buildRunDrvs
     ;
