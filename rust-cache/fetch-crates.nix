@@ -18,7 +18,14 @@
 let
   lock = builtins.fromTOML lockFileContents;
   packages = lock.package or [ ];
-  key = package: "${package.name} ${package.version}";
+  keyFor =
+    name: version: source:
+    builtins.toJSON [
+      name
+      version
+      source
+    ];
+  key = package: keyFor package.name package.version (package.source or null);
   byKey = builtins.listToAttrs (
     map (package: {
       name = key package;
@@ -75,17 +82,25 @@ let
   # Mirror nixpkgs `importCargoLock`: one `outputHashes."name-version"` entry
   # applies to every crate fetched from the same git commit SHA (e.g. a
   # multi-crate git workspace like `libghostty-vt` + `libghostty-vt-sys`).
-  gitRevByNameVer = builtins.listToAttrs (
-    map (pkg: {
-      name = "${pkg.name}-${pkg.version}";
-      value = gitRevOf pkg.source;
-    }) (builtins.filter isGitPkg packages)
-  );
+  gitPackages = builtins.filter isGitPkg packages;
+  gitHashKey = pkg: "${pkg.name}-${pkg.version}";
+  qualifiedGitHashKey = pkg: "${gitHashKey pkg} ${pkg.source}";
+  gitPackagesByHashKey = builtins.groupBy gitHashKey gitPackages;
+  gitRevByHashKey =
+    builtins.mapAttrs (_: matches: gitRevOf (builtins.head matches).source) (
+      lib.filterAttrs (_: matches: builtins.length matches == 1) gitPackagesByHashKey
+    )
+    // builtins.listToAttrs (
+      map (pkg: {
+        name = qualifiedGitHashKey pkg;
+        value = gitRevOf pkg.source;
+      }) gitPackages
+    );
 
   outputHashByGitRev = builtins.listToAttrs (
     builtins.filter (x: x.name != null) (
       lib.mapAttrsToList (nameVer: hash: {
-        name = gitRevByNameVer.${nameVer} or null;
+        name = gitRevByHashKey.${nameVer} or null;
         value = hash;
       }) outputHashes
     )
@@ -96,11 +111,19 @@ let
   unpackedGitCrate =
     pkg:
     let
-      hashKey = "${pkg.name}-${pkg.version}";
+      hashKey = gitHashKey pkg;
       rev = gitRevOf pkg.source;
       resolvedHash =
-        outputHashes.${hashKey}
-          or (if rev != null && outputHashByGitRev ? ${rev} then outputHashByGitRev.${rev} else null);
+        outputHashes.${qualifiedGitHashKey pkg} or (
+          if builtins.length gitPackagesByHashKey.${hashKey} == 1 && outputHashes ? ${hashKey} then
+            outputHashes.${hashKey}
+          else if rev != null && outputHashByGitRev ? ${rev} then
+            outputHashByGitRev.${rev}
+          else if outputHashes ? ${hashKey} then
+            throw "ambiguous cargoLock.outputHashes key ${hashKey}; use ${qualifiedGitHashKey pkg}"
+          else
+            null
+        );
       singleLock = ''
         version = ${toString (lock.version or 3)}
 
@@ -154,8 +177,7 @@ let
 in
 {
   inherit
-    packages
-    byKey
+    keyFor
     unpackedRegistryByKey
     tarballRegistryByKey
     unpackedGitByKey

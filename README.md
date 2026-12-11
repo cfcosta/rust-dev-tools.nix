@@ -134,7 +134,7 @@ This is a supported subset of the Nixpkgs builder interface, not a drop-in repla
 | `crateOverrides` | Native inputs, `env`, and `preBuild` by crate name, in the form of Nixpkgs' `defaultCrateOverrides`. |
 | `meta`, `passthru` | Final-package metadata and caller passthru attributes. `passthru.cargoArtifacts` and `passthru.buildOnly` are reserved. |
 
-For Git dependencies, place source hashes in `cargoLock.outputHashes`, keyed by `"crate-name-version"`. A supplied lockfile replaces the workspace lockfile in graph planning, local builds, and final packaging. Its path context is discarded after reading, so using `"${src}/Cargo.lock"` does not by itself invalidate external crates on source edits.
+For Git dependencies, place source hashes in `cargoLock.outputHashes`, keyed by `"crate-name-version"`. If multiple Git sources provide the same name and version, append a space and the full `source` value from `Cargo.lock` to distinguish them. A supplied lockfile replaces the workspace lockfile in graph planning, local builds, and final packaging. Its path context is discarded after reading, so using `"${src}/Cargo.lock"` does not by itself invalidate external crates on source edits.
 
 Package `env` takes precedence over setup `env` for local units. An explicit package `RUSTFLAGS` replaces the generated linker flags. `CARGO_PROFILE` is reserved. Select the profile with `buildType`.
 
@@ -157,7 +157,7 @@ crateOverrides.candle-kernels = _: {
 };
 ```
 
-See [the unit derivations decision](docs/decisions/unit-derivations.md) for how the plan is made and checked.
+See [the unit derivations decision](docs/decisions/unit-derivations.md) for the history of this design.
 
 ## Supported source layouts
 

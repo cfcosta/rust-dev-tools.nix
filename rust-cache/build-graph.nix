@@ -33,6 +33,7 @@ graph:
 let
   units = graph.units;
   inherit (crates)
+    keyFor
     unpackedRegistryByKey
     tarballRegistryByKey
     unpackedGitByKey
@@ -351,7 +352,7 @@ let
   srcForUnit =
     u:
     let
-      k = "${u.pkg_name} ${u.pkg_version}";
+      k = keyFor u.pkg_name u.pkg_version u.source;
       hasOwnBuildRun = builtins.any (d: d.is_build_script_run) u.deps;
     in
     if u.kind == "path" then

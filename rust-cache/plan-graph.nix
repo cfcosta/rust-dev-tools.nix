@@ -22,9 +22,16 @@ let
   parsePackage =
     pkgId:
     let
+      legacyParts = builtins.match ''([^ ]+) ([^ ]+) \((.+)\)'' pkgId;
       hashParts = builtins.match "([^#]+)#(.+)" pkgId;
     in
-    if hashParts != null then
+    if legacyParts != null then
+      {
+        name = builtins.elemAt legacyParts 0;
+        version = builtins.elemAt legacyParts 1;
+        source = builtins.elemAt legacyParts 2;
+      }
+    else if hashParts != null then
       let
         source = builtins.elemAt hashParts 0;
         rest = builtins.elemAt hashParts 1;
@@ -47,19 +54,17 @@ let
           inherit source;
         }
     else
-      let
-        legacyParts = builtins.match ''([^ ]+) ([^ ]+) \((.+)\)'' pkgId;
-      in
-      if legacyParts != null then
-        {
-          name = builtins.elemAt legacyParts 0;
-          version = builtins.elemAt legacyParts 1;
-          source = builtins.elemAt legacyParts 2;
-        }
-      else
-        throw "plan-graph.nix: unrecognised Cargo package id: ${pkgId}";
+      throw "plan-graph.nix: unrecognised Cargo package id: ${pkgId}";
 
-  parsedKey = p: "${p.name}\t${p.version}\t${p.source}";
+  parsedKey =
+    p:
+    let
+      # Legacy Git IDs may contain the lockfile commit. Modern package specs
+      # omit it, but metadata.source preserves it for compilation below.
+      specSource =
+        if lib.hasPrefix "git+" p.source then builtins.head (lib.splitString "#" p.source) else p.source;
+    in
+    "${p.name}\t${p.version}\t${specSource}";
 
   pkgById = builtins.listToAttrs (
     map (pkg: {
@@ -254,7 +259,7 @@ let
             parsedPkg = parsePackage pkgId;
             pKey = parsedKey parsedPkg;
             pkg = pkgById.${pkgId} or pkgByParsed.${pKey};
-            source = parsedPkg.source;
+            source = if (pkg.source or null) != null then pkg.source else parsedPkg.source;
             kind =
               if lib.hasPrefix "registry+" source || lib.hasPrefix "sparse+" source then
                 "registry"
