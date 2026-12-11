@@ -6,9 +6,9 @@ Import the checks alongside the other flake checks:
 // import ./checks/build-shapes { inherit pkgs self; }
 ```
 
-The module returns `testLibraryBinaryShape` and `testWorkspaceBuildScriptShape`. It uses only the public `setup` and `buildRustPackage` interface, the diagnostic dependency derivation, and Cargo's public JSON build output. It does not import a backend library or inspect an artifact archive format.
+The module returns `testLibraryBinaryShape` and `testWorkspaceBuildScriptShape`. It uses only the public `setup` and `buildRustPackage` interface, the diagnostic dependency derivation, and the builder's Cargo-shaped artifact inventory. It does not import a backend library or inspect an artifact archive format.
 
-Each check builds two stable-named source variants with identical manifests and lockfiles. It requires the dependency-artifact derivation to stay unchanged, the final derivation to change, and the installed executable to reflect the real edited sources. The final build must report the external registry dependency `cfg-if` as fresh. Local workspace crates are not required to be fresh; they contain the application code that must be rebuilt.
+Each check builds two stable-named source variants with identical manifests and lockfiles. It requires the dependency-artifact derivation to stay unchanged, the final derivation to change, and the installed executable to reflect the real edited sources. The external registry dependency `cfg-if` must appear in the inventory. Its `fresh` field is synthesized, so reuse is validated using derivation identity, not that field.
 
 The fixtures cover:
 

@@ -2,7 +2,9 @@
 
 Date: 2026-11-18
 
-Status: Accepted
+Status: Historical. The current builder uses Cargo for graph resolution and
+invokes rustc and rustdoc directly. It does not use the committed plans or Cargo
+artifact handoff described below. See the [current README](../../README.md).
 
 ## Context
 

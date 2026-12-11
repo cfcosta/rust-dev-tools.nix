@@ -4,6 +4,7 @@ let
   packages = import ./packages.nix { inherit pkgs self; };
   inherit (packages) before after;
   artifactPath = package: package.cargoArtifacts.drvPath;
+  externalUnitPaths = package: map (unit: unit.drvPath) package.cargoArtifacts.passthru.layers;
   changed = lib.mapAttrs (_: package: artifactPath package != artifactPath before) packages.variants;
   # Unexpected function arguments are evaluator errors, not catchable throws.
   # The companion script exercises that case in a separate Nix process.
@@ -18,6 +19,10 @@ in
   testLocalLifecycle = import ./local-lifecycle.nix { inherit pkgs self; };
 
   testCacheReuse =
+    assert lib.assertMsg (
+      builtins.length (externalUnitPaths before) == 1
+      && externalUnitPaths before == externalUnitPaths after
+    ) "both applications must use the same nonempty set of external crate derivations";
     assert lib.assertMsg (
       artifactPath before == artifactPath after
     ) "application-only changes must reuse the dependency artifact derivation";
