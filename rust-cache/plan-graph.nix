@@ -414,19 +414,22 @@ let
         ) rawUnits
       );
 
-      # Walk reachable units from roots so unused units in Cargo's graph are
-      # excluded just like plan-graph.py's DFS `visit`.
-      reachableByIdx = builtins.listToAttrs (
-        lib.imap0 (idx: u: {
-          name = toString idx;
-          value = lib.foldl' (acc: d: acc // reachableByIdx.${toString d.index}) {
-            ${toString idx} = resolved.${toString idx};
-          } (u.dependencies or [ ]);
-        }) rawUnits
-      );
+      # Follow each edge once instead of materializing a transitive closure at
+      # every node. Cargo's unit indices are unique within this graph.
       rootIndices = rawGraph.roots or [ ];
+      reachable = builtins.genericClosure {
+        startSet = map (key: { inherit key; }) rootIndices;
+        operator =
+          node: map (d: { key = d.index; }) ((builtins.elemAt rawUnits node.key).dependencies or [ ]);
+      };
+      # Keep the previous lexicographic index order for the public plan.
       reachableUnits = builtins.attrValues (
-        lib.foldl' (acc: r: acc // reachableByIdx.${toString r}) { } rootIndices
+        builtins.listToAttrs (
+          map (node: {
+            name = toString node.key;
+            value = resolved.${toString node.key};
+          }) reachable
+        )
       );
     in
     {
@@ -482,7 +485,18 @@ let
   ) mergedList;
 
   buildRoots = map (svh: globalIdBySvh.${svh}) buildResolved.rootSvhs;
-  allBuildUnits = lib.unique (map (svh: globalIdBySvh.${svh}) buildResolved.reachableSvhs);
+  # Deduplicate without lib.unique's quadratic scan, in first-occurrence order.
+  allBuildUnits = map (entry: entry.svh) (
+    lib.sort (a: b: a.index < b.index) (
+      map builtins.head (
+        builtins.attrValues (
+          builtins.groupBy (entry: entry.svh) (
+            lib.imap0 (index: svh: { inherit index svh; }) buildResolved.reachableSvhs
+          )
+        )
+      )
+    )
+  );
   testRootIds = map (svh: globalIdBySvh.${svh}) testResolved.rootSvhs;
   testRoots = builtins.filter (i: (builtins.elemAt unitsOut i).is_test) testRootIds;
   doctestRoots = builtins.filter (i: (builtins.elemAt unitsOut i).is_doctest) testRootIds;
@@ -496,5 +510,5 @@ in
     test = testRoots;
     doctest = doctestRoots;
   };
-  all_build_units = allBuildUnits;
+  all_build_units = map (svh: globalIdBySvh.${svh}) allBuildUnits;
 }
