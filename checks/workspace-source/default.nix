@@ -19,6 +19,12 @@ let
       // extra
     );
   package = build { };
+  afterMacroEdit = pkgs.runCommand "workspace-source-macro-edit" { } ''
+    cp -R ${src} "$out"
+    chmod -R u+w "$out"
+    printf '%s\n' macro-after > "$out/assets/macro.txt"
+  '';
+  editedPackage = build { src = afterMacroEdit; };
   assetLibKey =
     extra:
     let
@@ -51,16 +57,24 @@ assert
         ];
       }
       ''
-        cp -R ${src} workspace
-        chmod -R u+w workspace
-        cd workspace
         export CARGO_HOME="$NIX_BUILD_TOP/cargo-home"
         target=${pkgs.stdenv.hostPlatform.rust.rustcTargetSpec}
-        cargo build --offline --locked --release --target "$target"
-        cargo_output="$(target/$target/release/rdt-source-app)"
-        rdt_output="$(${package}/bin/rdt-source-app)"
-        test "$cargo_output" = 'shared workspace asset'
-        test "$rdt_output" = "$cargo_output"
+
+        compare() (
+          src="$1"
+          binary="$2"
+          marker="$3"
+          cp -R "$src" "$marker"
+          chmod -R u+w "$marker"
+          cd "$marker"
+          cargo build --offline --locked --release --target "$target"
+          cargo_output="$(target/$target/release/rdt-source-app)"
+          test "$cargo_output" = "$(printf 'shared workspace asset\n%s' "$marker")"
+          test "$("$binary")" = "$cargo_output"
+        )
+
+        compare ${src} ${package}/bin/rdt-source-app macro-before
+        compare ${afterMacroEdit} ${editedPackage}/bin/rdt-source-app macro-after
         touch "$out"
       '';
 }
