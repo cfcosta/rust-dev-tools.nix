@@ -61,10 +61,6 @@ done
 mkdir -p "$out_dir/build-out"
 final_build_out="$out_dir/build-out"
 
-work_out="${NIX_BUILD_TOP:-/tmp}/rdt-build-out"
-rm -rf "$work_out"
-mkdir -p "$work_out"
-
 host_triple="$("$rustc" -vV | sed -n 's/^host: //p')"
 if [ -z "$host_triple" ]; then
   echo "run-build-script.sh: could not determine rustc host triple" >&2
@@ -114,7 +110,9 @@ export HOST="$host_triple"
 export OPT_LEVEL="$opt_level"
 export DEBUG="$debug_flag"
 export PROFILE="$profile_name"
-export OUT_DIR="$work_out"
+# Generated files can embed absolute paths into OUT_DIR (e.g. nested
+# include!s or native linker scripts). Write in place so those paths survive.
+export OUT_DIR="$final_build_out"
 export NUM_JOBS="${NIX_BUILD_CORES:-1}"
 export CARGO_CFG_PANIC="$panic_mode"
 if [ "$debug_assertions" = "1" ]; then
@@ -238,10 +236,6 @@ if [ "$rc" -ne 0 ]; then
   exit "$rc"
 fi
 
-if [ -n "$(ls -A "$work_out")" ]; then
-  cp -a "$work_out/." "$final_build_out/"
-fi
-
 : >"$out_dir/rustc.args"
 : >"$out_dir/rustdoc.args"
 : >"$out_dir/link-search.args"
@@ -271,7 +265,6 @@ while IFS= read -r raw || [ -n "$raw" ]; do
   [[ "$body" == *=* ]] || continue
   key="${body%%=*}"
   val="${body#*=}"
-  val="${val//"$work_out"/"$final_build_out"}"
 
   case "$key" in
     rustc-cfg)
@@ -298,24 +291,22 @@ while IFS= read -r raw || [ -n "$raw" ]; do
         tok="${SPLIT_WORDS[$idx]}"
         idx=$((idx + 1))
         if [ "$tok" = "-l" ] && [ "$idx" -lt "$nwords" ]; then
-          arg="${SPLIT_WORDS[$idx]//"$work_out"/"$final_build_out"}"
+          arg="${SPLIT_WORDS[$idx]}"
           idx=$((idx + 1))
           printf '%s\n%s\n' "-l" "$arg" >>"$out_dir/rustc.args"
           printf '%s\n%s\n' "-l" "$arg" >>"$out_dir/rustdoc.args"
         elif [ "$tok" = "-L" ] && [ "$idx" -lt "$nwords" ]; then
-          arg="${SPLIT_WORDS[$idx]//"$work_out"/"$final_build_out"}"
+          arg="${SPLIT_WORDS[$idx]}"
           idx=$((idx + 1))
           printf '%s\n%s\n' "-L" "$arg" >>"$out_dir/rustc.args"
           printf '%s\n%s\n' "-L" "$arg" >>"$out_dir/rustdoc.args"
           printf '%s\n%s\n' "-L" "$arg" >>"$out_dir/link-search.args"
         elif [[ "$tok" == -l?* ]]; then
           arg="${tok#-l}"
-          arg="${arg//"$work_out"/"$final_build_out"}"
           printf '%s\n%s\n' "-l" "$arg" >>"$out_dir/rustc.args"
           printf '%s\n%s\n' "-l" "$arg" >>"$out_dir/rustdoc.args"
         elif [[ "$tok" == -L?* ]]; then
           arg="${tok#-L}"
-          arg="${arg//"$work_out"/"$final_build_out"}"
           printf '%s\n%s\n' "-L" "$arg" >>"$out_dir/rustc.args"
           printf '%s\n%s\n' "-L" "$arg" >>"$out_dir/rustdoc.args"
           printf '%s\n%s\n' "-L" "$arg" >>"$out_dir/link-search.args"
